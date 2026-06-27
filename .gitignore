@@ -1,0 +1,29 @@
+# macOS / Xcode
+.DS_Store
+macOS/build/
+macOS/*.pbxuser
+macOS/*.mode1v3
+macOS/*.mode2v3
+macOS/*.perspectivev3
+macOS/xcuserdata/
+macOS/.swiftpm/
+
+# Android / Gradle
+Android/.gradle/
+Android/build/
+Android/*/build/
+Android/local.properties
+Android/.idea/
+Android/*.iml
+Android/.cxx/
+
+# General
+*.log
+*.bak
+
+# AI & Agents
+.gemini/
+.agents/
+GEMINI.md
+AirPaste.md
+FirebaseCloudStoragePlan.md

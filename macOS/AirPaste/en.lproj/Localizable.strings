@@ -1,0 +1,40 @@
+// English
+"menu_status_waiting" = "Waiting for connection...";
+"menu_status_connected" = "Connected (%@)";
+"menu_recent_syncs" = "Recent Syncs";
+"menu_no_history" = "No history yet";
+"menu_pair_device" = "Pair New Device...";
+"menu_allow_history" = "Allow 3rd-party History";
+"menu_settings" = "Settings...";
+"menu_quit" = "Quit AirPaste";
+
+"pair_window_title" = "Pair with Android";
+"pair_instruction" = "Scan this QR code on your Android device to establish a secure link.";
+"pair_done" = "Done";
+
+"settings_title" = "AirPaste Settings";
+"settings_mac_name" = "Mac Name";
+"settings_mac_name_desc" = "This name will be shown on paired Android devices.";
+"settings_general" = "General";
+"settings_allow_clipboard" = "Save to Clipboard History";
+"settings_allow_clipboard_desc" = "Keep synced texts in 3rd-party clipboard managers like Maccy or Paste.";
+"settings_save_directory" = "Save Directory";
+"settings_save_directory_desc" = "Folder to save incoming files (PDFs, videos, etc).";
+
+"notif_pair_title" = "Pairing Successful";
+"notif_pair_body" = "Your Android device '%@' is securely connected.";
+"notif_copied_title" = "Text Copied";
+"notif_copied_body" = "Received text has been copied to clipboard.";
+"notif_image_title" = "Image Copied";
+"notif_image_body" = "Received image has been copied to clipboard.";
+
+"status_local_network" = "Local Network";
+"status_cloud_relay" = "Cloud Relay";
+
+"settings_devices" = "Devices";
+"settings_devices_desc" = "List of devices paired via QR code. You can set aliases for them.";
+"settings_device_alias" = "Alias";
+"settings_remove_device" = "Remove device";
+
+"history_photo" = "Photo";
+"history_screenshot" = "Screenshot";

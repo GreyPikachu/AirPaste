@@ -1,0 +1,40 @@
+// Russian
+"menu_status_waiting" = "Ожидание подключения...";
+"menu_status_connected" = "Подключено (%@)";
+"menu_recent_syncs" = "Недавние синхронизации";
+"menu_no_history" = "История пуста";
+"menu_pair_device" = "Привязать новое устройство...";
+"menu_allow_history" = "Разрешить историю буфера";
+"menu_settings" = "Настройки...";
+"menu_quit" = "Выйти из AirPaste";
+
+"pair_window_title" = "Привязка к Android";
+"pair_instruction" = "Отсканируйте этот QR-код на вашем Android-устройстве для безопасного подключения.";
+"pair_done" = "Готово";
+
+"settings_title" = "Настройки AirPaste";
+"settings_mac_name" = "Имя Mac";
+"settings_mac_name_desc" = "Это имя будет отображаться на подключенных Android устройствах.";
+"settings_general" = "Основные";
+"settings_allow_clipboard" = "Сохранять в историю буфера";
+"settings_allow_clipboard_desc" = "Сохранять текст в сторонние менеджеры буфера обмена (Maccy, Paste и др.).";
+"settings_save_directory" = "Папка для файлов";
+"settings_save_directory_desc" = "Папка для сохранения полученных файлов (PDF, видео и т.д.).";
+
+"notif_pair_title" = "Успешно подключено";
+"notif_pair_body" = "Ваше Android-устройство '%@' успешно привязано.";
+"notif_copied_title" = "Текст скопирован";
+"notif_copied_body" = "Полученный текст скопирован в буфер обмена.";
+"notif_image_title" = "Изображение скопировано";
+"notif_image_body" = "Полученное изображение скопировано в буфер обмена.";
+
+"status_local_network" = "Локальная Сеть";
+"status_cloud_relay" = "Облачный Релей";
+
+"settings_devices" = "Устройства";
+"settings_devices_desc" = "Список устройств, привязанных по QR-коду. Вы можете задать им псевдонимы.";
+"settings_device_alias" = "Псевдоним";
+"settings_remove_device" = "Удалить устройство";
+
+"history_photo" = "Фото";
+"history_screenshot" = "Скриншот";

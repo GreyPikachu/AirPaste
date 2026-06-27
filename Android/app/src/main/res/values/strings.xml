@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AirPaste</string>
+    <string name="accessibility_description">Monitoring clipboard for seamless sync with macOS.</string>
+</resources>

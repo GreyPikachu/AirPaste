@@ -1,0 +1,557 @@
+//
+//  AirPasteApp.swift
+//  AirPaste
+//
+//  Created by Fox on 14.05.2026.
+//
+
+import SwiftUI
+import Combine
+import CoreImage
+import UserNotifications
+
+@main
+struct AirPasteApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    
+    var body: some Scene {
+        // No WindowGroup here to prevent a window from opening on launch
+        Settings {
+            SettingsView()
+        }
+    }
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var statusItem: NSStatusItem?
+    var pairingWindow: NSWindow?
+    let networkService = NetworkService()
+    let cloudRelay = FirebaseCloudRelay()
+    
+    var statusHostingView: NSHostingView<StatusMenuItemView>?
+    let statusMenu = NSMenu()
+    var statusMenuItem: NSMenuItem?
+    var currentStatus: String = "Waiting for connection..."
+    var cancellables = Set<AnyCancellable>()
+    var previousTransferCount: Int = 0
+    // Маркер первого NSMenuItem истории в меню (для перестройки)
+    private var historyStartIndex: Int = 0
+    // SwiftUI-хостинг для активных передач
+    private var transfersHostingView: NSHostingView<ActiveTransfersView>?
+    
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusItem()
+        networkService.start()
+        
+        // Restore sandbox bookmark on startup so history previews can be read immediately
+        _ = BookmarkManager.shared.restoreBookmark()
+        
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        
+        // Start Cloud Relay if we have a key
+        if let key = SecurityManager.shared.currentKey {
+            cloudRelay.start(sharedSecret: key) { [weak self] type, data in
+                self?.handleRelayedData(type: type, data: data)
+            }
+            // Запускаем WebRTC-менеджер для P2P туннеля через интернет
+            WebRTCManager.shared.start(sharedKey: key)
+        }
+        
+        // Наблюдение за статусом сети
+        networkService.$status.sink { [weak self] newStatus in
+            // self?.statusMenuItem?.title = "Статус: \(newStatus)"
+            // Obsolete: UI is driven by currentStatus and updateStatusText()
+        }.store(in: &cancellables)
+        
+        // Подписка на входящие данные буфера обмена (typed notifications from NetworkService)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleIncomingText(_:)), name: .didReceiveTextData, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleIncomingImage(_:)), name: .didReceiveImageData, object: nil)
+        // Legacy fallback (for backward compatibility)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleIncomingData(_:)), name: .didReceiveClipboardData, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateHistoryUI(_:)), name: .didUpdateClipboardHistory, object: nil)
+        
+        FileTransferManager.shared.$activeTransfers
+            .map { $0.isEmpty }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.rebuildHistorySection()
+            }
+            .store(in: &cancellables)
+            
+        WebRTCManager.shared.$isConnected
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isConnected in
+                self?.updateP2PStatusText(isConnected: isConnected)
+            }
+            .store(in: &cancellables)
+            
+        HistoryManager.shared.$items
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.rebuildHistorySection()
+            }
+            .store(in: &cancellables)
+            
+        NotificationCenter.default.addObserver(forName: NSNotification.Name("DismissMenu"), object: nil, queue: .main) { [weak self] _ in
+            self?.statusItem?.menu?.cancelTracking()
+        }
+    }
+    
+    private func handleRelayedData(type: UInt8, data: Data) {
+        guard let packetType = NetworkService.PacketType(rawValue: type) else { return }
+        
+        let payload: Data
+        if packetType.isEncrypted {
+            // Data from Cloud Relay needs to be decrypted if it's marked as encrypted
+            guard let decrypted = SecurityManager.shared.decrypt(data: data) else { return }
+            payload = decrypted
+        } else {
+            payload = data
+        }
+        
+        DispatchQueue.main.async {
+            if !packetType.isImage {
+                if let text = String(data: payload, encoding: .utf8) {
+                    NotificationCenter.default.post(name: .didReceiveTextData, object: text, userInfo: ["source": "status_cloud_relay".localized])
+                }
+            } else {
+                NotificationCenter.default.post(name: .didReceiveImageData, object: payload, userInfo: ["source": "status_cloud_relay".localized, "isScreenshot": packetType.isScreenshot])
+            }
+        }
+    }
+    
+    @objc func handleIncomingText(_ notification: Notification) {
+        if let source = notification.userInfo?["source"] as? String {
+            currentStatus = source
+            updateStatusText()
+        }
+        
+        if let text = notification.object as? String {
+            if text.hasPrefix("__PAIR_SUCCESS__") {
+                let parts = text.split(separator: ":", maxSplits: 1).map(String.init)
+                let deviceName = parts.count > 1 ? parts[1] : "Unknown Device"
+                
+                // Закрываем QR-окно (если оно открыто)
+                if let window = self.pairingWindow {
+                    window.close()
+                    self.pairingWindow = nil
+                }
+                
+                // Всегда регистрируем устройство и показываем уведомление
+                DeviceManager.shared.addDevice(name: deviceName)
+                
+                // Перезапуск WebRTC P2P с текущим ключом (на случай нового сопряжения)
+                if let key = SecurityManager.shared.currentKey {
+                    WebRTCManager.shared.start(sharedKey: key)
+                }
+                
+                let content = UNMutableNotificationContent()
+                content.title = "notif_pair_title".localized
+                content.body = "notif_pair_body".localized(with: deviceName)
+                content.sound = .default
+                let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+                UNUserNotificationCenter.current().add(request)
+                
+                return
+            }
+            
+            ClipboardManager.shared.copyText(text)
+            showNotification(title: "notif_copied_title".localized, body: "notif_copied_body".localized)
+            animateIcon()
+        }
+    }
+    
+    @objc func handleIncomingImage(_ notification: Notification) {
+        if let source = notification.userInfo?["source"] as? String {
+            currentStatus = source
+            updateStatusText()
+        }
+        let isScreenshot = notification.userInfo?["isScreenshot"] as? Bool ?? false
+        
+        if let data = notification.object as? Data {
+            ClipboardManager.shared.copyImageFromData(data, isScreenshot: isScreenshot)
+            showNotification(title: "notif_image_title".localized, body: "notif_image_body".localized)
+            animateIcon()
+        }
+    }
+    
+    @objc func handleIncomingData(_ notification: Notification) {
+        if let data = notification.object as? Data {
+            ClipboardManager.shared.copyToClipboard(data: data)
+            animateIcon()
+        }
+    }
+    
+    func showNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+    
+    func animateIcon() {
+        guard let button = statusItem?.button else { return }
+        
+        // Быстрая анимация: меняем иконку на "заполненную" или другую на короткое время
+        let originalImage = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "AirPaste")
+        let activeImage = NSImage(systemSymbolName: "paperplane.circle.fill", accessibilityDescription: "Receiving...")
+        
+        button.image = activeImage
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            button.image = originalImage
+        }
+    }
+    
+    @objc func updateHistoryUI(_ notification: Notification) {
+        if let entry = notification.object as? HistoryItem {
+            HistoryManager.shared.add(entry)
+            if entry.fileURL != nil {
+                animateIcon()
+            }
+        }
+    }
+    
+    func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        
+        if let button = statusItem?.button {
+            button.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "AirPaste")
+        }
+        
+        statusMenu.delegate = self
+        statusItem?.menu = statusMenu
+        setupMenu()
+    }
+    
+    // MARK: - NSMenuDelegate
+
+    func menuDidClose(_ menu: NSMenu) {}
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        HistoryManager.shared.cleanupMissingFiles()
+        rebuildHistorySection()
+    }
+
+    // MARK: - History section rebuild
+
+    /// Пересобирает только блок истории внутри уже существующего меню.
+    /// Не трогает «Статус», «Привязать», «Настройки», «Выйти».
+    private func rebuildHistorySection() {
+        let menu = statusMenu
+
+        // Удаляем всё от historyStartIndex до первого сепаратора после него
+        // (это блок: [transfers?] [separator?] [заголовок] [items...] [separator])
+        while menu.items.count > historyStartIndex {
+            let item = menu.items[historyStartIndex]
+            // Стоп: дошли до статического нижнего сепаратора
+            // Он идёт перед "Привязать новое устройство"
+            if item.isSeparatorItem,
+               let next = menu.items[safe: historyStartIndex + 1],
+               !next.isSeparatorItem,
+               next.action == #selector(showPairingCode) {
+                break
+            }
+            menu.removeItem(at: historyStartIndex)
+        }
+
+        var insertAt = historyStartIndex
+
+        func insert(_ item: NSMenuItem) {
+            menu.insertItem(item, at: insertAt)
+            insertAt += 1
+        }
+
+        // ── Активные передачи ────────────────────────────────────────────
+        let transfers = FileTransferManager.shared.activeTransfers
+        if !transfers.isEmpty {
+            let transferItem = NSMenuItem()
+            let transferView = NSHostingView(rootView: ActiveTransfersView())
+            transferView.frame = NSRect(x: 0, y: 0, width: 360, height: 1)
+            transferView.autoresizingMask = [.width]
+            transferView.setFrameSize(transferView.fittingSize)
+            transferItem.view = transferView
+            transfersHostingView = transferView
+            insert(transferItem)
+            insert(NSMenuItem.separator())
+        }
+
+        // ── Заголовок «Недавние синхронизации» ──────────────────────────
+        let headerItem = NSMenuItem()
+        let headerView = NSHostingView(rootView:
+            Text("menu_recent_syncs".localized)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 16)
+                .padding(.trailing, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+        )
+        headerView.autoresizingMask = [.width]
+        headerView.frame = NSRect(x: 0, y: 0, width: 360, height: 22)
+        headerItem.view = headerView
+        insert(headerItem)
+
+        // ── Элементы истории ─────────────────────────────────────────────
+        let items = HistoryManager.shared.items
+        if items.isEmpty {
+            let emptyItem = NSMenuItem()
+            let emptyView = NSHostingView(rootView:
+                Text("menu_no_history".localized)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+            )
+            emptyView.autoresizingMask = [.width]
+            emptyView.frame = NSRect(x: 0, y: 0, width: 360, height: 24)
+            emptyItem.view = emptyView
+            insert(emptyItem)
+        } else {
+            // Показываем только последние 5 элементов в меню
+            let recentItems = Array(items.prefix(5))
+            for histItem in recentItems {
+                let menuItem = NSMenuItem()
+                menuItem.target = self
+                let itemView = HistoryMenuItemView(item: histItem) {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    
+                    if histItem.typeIsImage, let path = histItem.cachedImagePath ?? histItem.fileURL?.path, let img = NSImage(contentsOfFile: path) {
+                        ClipboardManager.shared.copyImageWithoutHistory(img)
+                    } else if let url = histItem.fileURL {
+                        pb.writeObjects([url as NSPasteboardWriting])
+                    } else {
+                        ClipboardManager.shared.copyTextWithoutHistory(histItem.text)
+                    }
+                }
+                menuItem.view = itemView
+                insert(menuItem)
+            }
+            
+            // Кнопка «Вся история...» — показываем всегда, если история есть
+            let allHistoryItem = NSMenuItem(
+                title: "Вся история...",
+                action: #selector(openHistoryWindow),
+                keyEquivalent: "h"
+            )
+            allHistoryItem.target = self
+            allHistoryItem.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+            insert(allHistoryItem)
+        }
+
+        insert(NSMenuItem.separator())
+    }
+    
+    func setupMenu() {
+        let menu = statusMenu
+        menu.minimumWidth = 360
+        menu.removeAllItems()
+
+        // Статус
+        let statusItem = NSMenuItem()
+        let statusView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
+        let hostingView = NSHostingView(rootView: statusView)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 360, height: 26)
+        statusItem.view = hostingView
+        
+        menu.addItem(statusItem)
+        self.statusMenuItem = statusItem
+        self.statusHostingView = hostingView
+        
+        menu.addItem(NSMenuItem.separator())
+
+        // Запоминаем индекс, с которого начинается динамическая часть (история)
+        historyStartIndex = menu.items.count
+
+        // Динамическая часть строится через rebuildHistorySection()
+        // Сначала ставим нижние статичные пункты-якоря
+        let pairItem = NSMenuItem(title: "menu_pair_device".localized, action: #selector(showPairingCode), keyEquivalent: "p")
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(pairItem)
+        menu.addItem(NSMenuItem.separator())
+        let openFolderItem = NSMenuItem(title: "Открыть папку файлов", action: #selector(openSavedFilesFolder), keyEquivalent: "o")
+        openFolderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        menu.addItem(openFolderItem)
+        menu.addItem(NSMenuItem(title: "menu_settings".localized, action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "menu_quit".localized, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+
+        // Сразу строим историю
+        rebuildHistorySection()
+    }
+
+    /// Обновляет только строку статуса — без перестройки меню
+    func updateStatusText() {
+        statusHostingView?.rootView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
+    }
+    
+    func updateP2PStatusText(isConnected: Bool) {
+        statusHostingView?.rootView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: isConnected)
+    }
+    
+    private func updateStatusItemAppearance() {
+        // Obsolete
+    }
+    
+    @objc func copyFromHistory(_ sender: NSMenuItem) {
+        // Obsolete
+    }
+    
+    @objc func showPairingCode() {
+        let hasExistingKey = SecurityManager.shared.currentKey != nil
+        let base64Key = SecurityManager.shared.getCurrentOrGeneratePairingCode()
+        
+        // Start Cloud Relay / WebRTC only if we didn't have a key before
+        // (if we already had a key, they are already running)
+        if !hasExistingKey, let key = SecurityManager.shared.currentKey {
+            cloudRelay.start(sharedSecret: key) { [weak self] type, data in
+                self?.handleRelayedData(type: type, data: data)
+            }
+            WebRTCManager.shared.start(sharedKey: key)
+        }
+        
+        let ip = getLocalIPAddress() ?? "0.0.0.0"
+        let port = networkService.currentPort ?? 0
+        let defaultName = Host.current().localizedName ?? "My Mac"
+        let savedName = UserDefaults.standard.string(forKey: "device_name") ?? defaultName
+        
+        let code = "airpaste:\(base64Key):\(ip):\(port):\(savedName)"
+        
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 400),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "pair_window_title".localized
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.center()
+        
+        let pairingView = PairingView(
+            base64Key: base64Key,
+            ipAddress: ip,
+            port: port,
+            deviceName: savedName,
+            closeAction: { [weak self] in
+                self?.pairingWindow?.close()
+                self?.pairingWindow = nil
+            }
+        )
+        
+        window.contentView = NSHostingView(rootView: pairingView)
+        
+        self.pairingWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    var settingsWindow: NSWindow?
+    
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 250),
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "settings_title".localized
+            window.titlebarAppearsTransparent = true
+            window.isReleasedWhenClosed = false
+            window.center()
+            
+            window.contentView = NSHostingView(rootView: SettingsView())
+            self.settingsWindow = window
+            
+            // To ensure the window sets itself to nil when closed
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                self?.settingsWindow = nil
+            }
+        }
+        
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    @objc func openSavedFilesFolder() {
+        let url: URL
+        if let bookmarkedUrl = BookmarkManager.shared.restoreBookmark() {
+            url = bookmarkedUrl
+        } else {
+            let defaultDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!.appendingPathComponent("AirPaste")
+            let dirPath = UserDefaults.standard.string(forKey: "save_directory") ?? defaultDir.path
+            url = URL(fileURLWithPath: dirPath)
+        }
+        
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        
+        NSWorkspace.shared.open(url)
+    }
+    
+    var historyWindow: NSWindow?
+    
+    @objc func openHistoryWindow() {
+        if historyWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "История"
+            window.titlebarAppearsTransparent = true
+            window.isReleasedWhenClosed = false
+            // Включаем прозрачность окна для Liquid Glass blur
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.center()
+            
+            let hostingView = NSHostingView(rootView: HistoryWindowView())
+            window.contentView = hostingView
+            self.historyWindow = window
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                self?.historyWindow = nil
+            }
+        }
+        historyWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+struct StatusMenuItemView: View {
+    let currentStatus: String
+    let isP2PConnected: Bool
+    
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(currentStatus == "Waiting for connection..." 
+                 ? "menu_status_waiting".localized 
+                 : "menu_status_connected".localized(with: currentStatus))
+                .font(.system(size: 14))
+                .lineLimit(1)
+            
+            Spacer()
+            
+            Image(systemName: isP2PConnected ? "bolt.fill" : "bolt.slash.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(isP2PConnected ? .green : .secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .frame(width: 360, alignment: .leading)
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}

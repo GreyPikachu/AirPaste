@@ -1,0 +1,679 @@
+package com.example.airpaste
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import androidx.core.app.NotificationCompat
+
+class SentinelService : Service() {
+
+    companion object {
+        private const val TAG = "SentinelService"
+        private const val CHANNEL_ID = "sentinel_channel"
+        private const val NOTIFICATION_ID = 1
+        const val ACTION_CANCEL_TRANSFER = "com.example.airpaste.ACTION_CANCEL_TRANSFER"
+    }
+
+    private var mediaSentinel: MediaSentinel? = null
+    private var logcatWatcher: LogcatWatcher? = null
+    private var nsdHelper: NsdHelper? = null
+    private val networkClient = NetworkClient()
+    private val imageCompressor = ImageCompressor()
+    private lateinit var cloudRelay: DataRelay
+    private lateinit var cryptoManager: CryptoManager
+    private var webRtcClient: WebRTCSignalingClient? = null
+    
+    private var discoveredHost: String? = null
+    private var discoveredPort: Int? = null
+    
+    private var directIp: String? = null
+    private var directPort: Int? = null
+    
+    // MulticastLock needed for mDNS to work on WiFi
+    private var multicastLock: WifiManager.MulticastLock? = null
+    
+    // Network change monitoring
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val handler = Handler(Looper.getMainLooper())
+    
+    private val clipboardReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ClipboardReaderActivity.ACTION_CLIPBOARD_DATA || intent?.action == ShareActivity.ACTION_SHARE_DATA) {
+                val text = intent.getStringExtra(ClipboardReaderActivity.EXTRA_TEXT)
+                val uriStr = intent.getStringExtra(ClipboardReaderActivity.EXTRA_URI)
+                val uris = intent.getStringArrayListExtra(ShareActivity.EXTRA_URIS)
+                
+                if (uris != null && uris.isNotEmpty()) {
+                    Log.i(TAG, "Received shared uris: ${uris.size}")
+                    for (u in uris) {
+                        val uri = android.net.Uri.parse(u)
+                        sendFileOrMedia(uri)
+                    }
+                } else if (uriStr != null) {
+                    val uri = android.net.Uri.parse(uriStr)
+                    Log.i(TAG, "Received clipboard/shared uri: $uri")
+                    sendFileOrMedia(uri)
+                } else if (text != null) {
+                    Log.i(TAG, "Received clipboard/shared text: ${text.take(20)}...")
+                    sendText(text)
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        Log.i(TAG, "=== SentinelService onCreate() ===")
+        cryptoManager = CryptoManager(this)
+        networkClient.cryptoManager = cryptoManager
+        
+        val secretBytes = cryptoManager.getSharedSecretBytes()
+        if (secretBytes != null) {
+            cloudRelay = FirebaseCloudRelay(secretBytes)
+            webRtcClient = WebRTCSignalingClient(secretBytes, this)
+            webRtcClient?.connect()
+        } else {
+            cloudRelay = CloudRelayStub()
+        }
+        createNotificationChannel()
+        acquireMulticastLock()
+        setupMediaMonitoring()
+        registerClipboardReceiver()
+        setupLogcatWatcher()
+        setupClipboardBait()
+        loadDirectConnectionInfo()
+        setupNsd()
+        setupNetworkChangeMonitor()
+        Log.i(TAG, "Encryption: ${if (cryptoManager.isKeyAvailable) "ENABLED" else "DISABLED (not paired)"}")
+    }
+
+    // ======== MulticastLock — essential for mDNS on WiFi ========
+
+    private fun acquireMulticastLock() {
+        try {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wifiManager.createMulticastLock("AirPaste_mDNS").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            Log.i(TAG, "MulticastLock acquired — mDNS will work on WiFi")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to acquire MulticastLock", e)
+        }
+    }
+
+    // ======== Network change detection ========
+
+    private fun setupNetworkChangeMonitor() {
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        
+        networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                Log.i(TAG, ">>> NETWORK AVAILABLE: WiFi connected. Restarting mDNS discovery...")
+                // Clear old discovered target since network changed
+                discoveredHost = null
+                discoveredPort = null
+                // Delay slightly to let the network settle
+                handler.postDelayed({
+                    setupNsd()
+                }, 2000)
+            }
+
+            override fun onLost(network: Network) {
+                Log.w(TAG, ">>> NETWORK LOST: WiFi disconnected. Clearing discovered target.")
+                discoveredHost = null
+                discoveredPort = null
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                // Network capabilities changed (e.g., gained internet)
+                if (discoveredHost == null) {
+                    Log.i(TAG, ">>> NETWORK CAPABILITIES CHANGED. Re-trying mDNS discovery...")
+                    handler.removeCallbacksAndMessages(null)
+                    handler.postDelayed({
+                        setupNsd()
+                    }, 1500)
+                }
+            }
+        }
+        
+        connectivityManager?.registerNetworkCallback(request, networkCallback!!)
+        Log.i(TAG, "Network change monitor registered")
+    }
+
+    // ======== Direct connection info from QR code ========
+
+    private fun loadDirectConnectionInfo() {
+        val prefs = getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+        val ip = prefs.getString("direct_ip", null)
+        val port = prefs.getInt("direct_port", 0)
+        if (ip != null && port > 0) {
+            directIp = ip
+            directPort = port
+            Log.i(TAG, "Loaded direct connection info: $directIp:$directPort")
+        } else {
+            directIp = null
+            directPort = null
+        }
+    }
+
+    private var pendingRetryUri: android.net.Uri? = null
+
+    // ======== NSD Discovery ========
+
+    private fun setupNsd() {
+        Log.i(TAG, "=== setupNsd() called. Previous target: $discoveredHost:$discoveredPort ===")
+        nsdHelper?.stopDiscovery()
+        nsdHelper = NsdHelper(this, onServiceFound = { info ->
+            try {
+                discoveredHost = info.host?.hostAddress
+                discoveredPort = info.port
+                Log.i(TAG, "!!! TARGET DISCOVERED via mDNS: $discoveredHost:$discoveredPort (name=${info.serviceName}) !!!")
+                
+                val retryUri = pendingRetryUri
+                if (retryUri != null) {
+                    pendingRetryUri = null
+                    Log.i(TAG, "Retrying pending file: $retryUri")
+                    handler.post {
+                        android.widget.Toast.makeText(this@SentinelService, "Mac найден, отправка файла...", android.widget.Toast.LENGTH_SHORT).show()
+                        sendFileOrMedia(retryUri)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Exception in onServiceFound lambda", e)
+            }
+        }, onServiceLost = { info ->
+            Log.w(TAG, "!!! TARGET LOST via mDNS: ${info.serviceName}. Clearing discovered target.")
+            discoveredHost = null
+            discoveredPort = null
+        })
+        nsdHelper?.startDiscovery()
+        Log.i(TAG, "=== setupNsd() finished, discovery initiated ===")
+    }
+
+    // ======== Send data ========
+
+    private fun getTargetHostAndPort(): Pair<String?, Int?> {
+        val host = discoveredHost ?: directIp
+        val port = discoveredPort ?: directPort
+        return Pair(host, port)
+    }
+
+    private fun sendText(text: String) {
+        val (host, port) = getTargetHostAndPort()
+        Log.i(TAG, "sendText() called. host=$host port=$port textLen=${text.length}")
+        val dataBytes = text.toByteArray()
+        if (host != null && port != null) {
+            Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
+            networkClient.sendData(host, port, NetworkClient.TYPE_TEXT, dataBytes) { success ->
+                if (!success && cloudRelay.isAvailable) {
+                    Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
+                    cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { relaySuccess ->
+                        if (relaySuccess) Log.i(TAG, "Text sent via Cloud Relay")
+                        else Log.e(TAG, "Cloud Relay failed to send text")
+                    }
+                }
+            }
+        } else if (cloudRelay.isAvailable) {
+            Log.i(TAG, "No local receiver, using Cloud Relay for text")
+            cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { success ->
+                if (success) Log.i(TAG, "Text sent via Cloud Relay")
+                else Log.e(TAG, "Cloud Relay failed to send text")
+            }
+        } else {
+            Log.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
+        }
+    }
+
+    private fun sendFileOrMedia(uri: android.net.Uri) {
+        val mimeType = getMimeType(uri)
+        Log.i(TAG, "sendFileOrMedia: uri=$uri, mimeType=$mimeType")
+        if (mimeType?.startsWith("image/") == true) {
+            sendMedia(uri, isScreenshot = false)
+        } else {
+            sendFile(uri)
+        }
+    }
+
+    private fun getMimeType(uri: android.net.Uri): String? {
+        return if (uri.scheme == android.content.ContentResolver.SCHEME_CONTENT) {
+            contentResolver.getType(uri)
+        } else {
+            android.webkit.MimeTypeMap.getFileExtensionFromUrl(uri.toString())?.let {
+                android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.lowercase())
+            }
+        }
+    }
+
+    private fun getFileInfo(uri: android.net.Uri): Pair<String, Long> {
+        var name = "file"
+        var size = 0L
+        try {
+            if (uri.scheme == "file") {
+                val file = java.io.File(uri.path ?: "")
+                name = file.name
+                size = file.length()
+            } else {
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (nameIndex != -1) name = cursor.getString(nameIndex) ?: "file"
+                        if (sizeIndex != -1) size = cursor.getLong(sizeIndex)
+                    }
+                }
+                if (size <= 0) {
+                    try {
+                        contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            val statSize = pfd.statSize
+                            if (statSize > 0) size = statSize
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to get statSize for uri=$uri", e)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to get file info", e)
+        }
+        return Pair(name, size)
+    }
+
+    private fun sendFile(uri: android.net.Uri) {
+        // ВАЖНО: Uri-разрешение живёт только пока обрабатывается Intent.
+        // TCP-таймаут (2с) убивает разрешение раньше, чем срабатывает фоллбэк.
+        // Решение: копируем файл в наш кэш СЕЙЧАС, пока разрешение есть.
+        val (name, size) = getFileInfo(uri)
+        val cachedFile = copyUriToCache(uri, name)
+        if (cachedFile == null) {
+            Log.e(TAG, "Failed to cache file, cannot send")
+            handler.post {
+                android.widget.Toast.makeText(this, "Не удалось прочитать файл", android.widget.Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        val cachedUri = android.net.Uri.fromFile(cachedFile)
+        val finalSize = if (size > 0) size else cachedFile.length()
+
+        val (host, port) = getTargetHostAndPort()
+        if (host != null && port != null) {
+            try {
+                val inputStream = cachedFile.inputStream()
+                networkClient.sendFileStream(host, port, name, finalSize, inputStream, onProgress = { progress ->
+                    updateProgressNotification(progress, name)
+                }) { success ->
+                    restoreDefaultNotification()
+                    if (!success) {
+                        Log.w(TAG, "Local file send failed. Trying WebRTC P2P fallback...")
+                        handler.post {
+                            android.widget.Toast.makeText(this@SentinelService, "Локальная сеть недоступна, пробую P2P туннель...", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        sendFileViaWebRTC(cachedFile, name, finalSize)
+                    } else {
+                        cachedFile.delete() // Очищаем кэш после успешной отправки
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to open cached file stream", e)
+                restoreDefaultNotification()
+            }
+        } else {
+            // Mac не найден в локальной сети — сразу пробуем WebRTC P2P
+            Log.w(TAG, "No local receiver found, trying WebRTC P2P...")
+            handler.post {
+                android.widget.Toast.makeText(this, "Mac не в локальной сети, устанавливаю P2P туннель...", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            sendFileViaWebRTC(cachedFile, name, finalSize)
+        }
+    }
+
+    /**
+     * Копирует файл из Uri в кэш приложения, пока Uri-разрешение активно.
+     * Возвращает null если не удалось прочитать файл.
+     */
+    private fun copyUriToCache(uri: android.net.Uri, name: String): java.io.File? {
+        return try {
+            val cacheDir = java.io.File(cacheDir, "webrtc_queue").also { it.mkdirs() }
+            val dest = java.io.File(cacheDir, name.replace("/", "_"))
+            contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+            Log.i(TAG, "Cached file for transfer: ${dest.path} (${dest.length()} bytes)")
+            dest
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to copy uri to cache: $uri", e)
+            null
+        }
+    }
+
+    /**
+     * Этап 5: Отправка файла через WebRTC P2P туннель как фоллбэк.
+     * Принимает уже скопированный File из кэша — разрешения не нужны.
+     */
+    private fun sendFileViaWebRTC(cachedFile: java.io.File, name: String, size: Long) {
+        val secretBytes = cryptoManager.getSharedSecretBytes()
+        if (secretBytes == null) {
+            Log.e(TAG, "WebRTC P2P failed: no pairing key available")
+            handler.post {
+                android.widget.Toast.makeText(this, "P2P недоступен: устройства не сопряжены", android.widget.Toast.LENGTH_LONG).show()
+            }
+            cachedFile.delete()
+            return
+        }
+
+        if (webRtcClient == null) {
+            webRtcClient = WebRTCSignalingClient(secretBytes, this)
+            webRtcClient?.connect()
+        }
+
+        webRtcClient?.sendFile(
+            inputStream = cachedFile.inputStream(),
+            fileName = name,
+            fileSize = size,
+            onProgress = { progress ->
+                handler.post { updateProgressNotification((progress * 100).toInt(), name) }
+            },
+            onComplete = { success ->
+                handler.post {
+                    restoreDefaultNotification()
+                    cachedFile.delete() // Очищаем кэш
+                    if (success) {
+                        Log.i(TAG, "File sent successfully via WebRTC P2P!")
+                        android.widget.Toast.makeText(this@SentinelService, "Файл отправлен через P2P туннель ✓", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        Log.e(TAG, "WebRTC P2P transfer failed")
+                        android.widget.Toast.makeText(this@SentinelService, "Файл не отправлен: P2P туннель не удалось установить", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        )
+    }
+
+    private fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean) {
+        val (host, port) = getTargetHostAndPort()
+        val type = if (isScreenshot) NetworkClient.TYPE_SCREENSHOT else NetworkClient.TYPE_IMAGE
+        if (host != null && port != null) {
+            // Try compressed path first
+            val compressed = imageCompressor.compress(contentResolver, uri)
+            if (compressed != null) {
+                Log.i(TAG, "Sending compressed image: ${compressed.compressedSize / 1024}KB " +
+                        "(${compressed.width}x${compressed.height}), " +
+                        "compressed in ${compressed.compressionTimeMs}ms")
+                networkClient.sendData(host, port, type, compressed.bytes) { success ->
+                    if (!success && cloudRelay.isAvailable) {
+                        Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
+                        cloudRelay.send(type, compressed.bytes) { relaySuccess ->
+                            if (relaySuccess) Log.i(TAG, "Image sent via Cloud Relay")
+                            else Log.e(TAG, "Cloud Relay failed to send image")
+                        }
+                    }
+                }
+            } else {
+                // Fallback: send raw stream
+                Log.w(TAG, "Compression failed, falling back to raw stream for: $uri")
+                try {
+                    contentResolver.openInputStream(uri)?.use { inputStream ->
+                        val size = inputStream.available().toLong()
+                        networkClient.sendStream(host, port, type, size, inputStream)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to open media stream (fallback)", e)
+                }
+            }
+        } else if (cloudRelay.isAvailable) {
+            Log.i(TAG, "No local receiver, using Cloud Relay for media")
+            val compressed = imageCompressor.compress(contentResolver, uri)
+            if (compressed != null) {
+                cloudRelay.send(type, compressed.bytes) { success ->
+                    if (success) Log.i(TAG, "Media sent via Cloud Relay")
+                    else Log.e(TAG, "Cloud Relay failed to send media")
+                }
+            } else {
+                Log.e(TAG, "Cannot send media via Cloud Relay: compression failed")
+            }
+        } else {
+            Log.w(TAG, "Cannot send media: No receiver discovered and Cloud Relay unavailable")
+        }
+    }
+
+    // ======== Monitoring setup ========
+
+    private fun setupMediaMonitoring() {
+        mediaSentinel = MediaSentinel(this) { uri, isScreenshot ->
+            Log.d(TAG, "New media to sync: $uri, isScreenshot=$isScreenshot")
+            sendMedia(uri, isScreenshot)
+        }
+        mediaSentinel?.start()
+    }
+
+    private fun setupLogcatWatcher() {
+        logcatWatcher = LogcatWatcher(this)
+        logcatWatcher?.start()
+    }
+
+    private fun setupClipboardBait() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.addPrimaryClipChangedListener {
+            Log.d(TAG, "Bait listener triggered")
+        }
+    }
+
+    private fun registerClipboardReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(ClipboardReaderActivity.ACTION_CLIPBOARD_DATA)
+            addAction(ShareActivity.ACTION_SHARE_DATA)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(clipboardReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(clipboardReceiver, filter)
+        }
+    }
+
+    // ======== Service lifecycle ========
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.i(TAG, "=== onStartCommand() called. intent=$intent flags=$flags startId=$startId ===")
+        
+        // Reload crypto key in case it was updated via QR pairing
+        cryptoManager.reloadKey()
+        val secretBytes = cryptoManager.getSharedSecretBytes()
+        cloudRelay = if (secretBytes != null) {
+            FirebaseCloudRelay(secretBytes)
+        } else {
+            CloudRelayStub()
+        }
+        
+        if (intent?.action == ACTION_CANCEL_TRANSFER) {
+            Log.i(TAG, "Cancel transfer requested")
+            networkClient.cancelTransfer()
+            restoreDefaultNotification()
+            return START_STICKY
+        }
+        
+        loadDirectConnectionInfo()
+        
+        if (intent?.action == "ACTION_PAIRING_SCANNED") {
+            Log.i(TAG, "Pairing scanned, clearing mDNS cache to force new IP/Port")
+            discoveredHost = null
+            discoveredPort = null
+            
+            // Перезапуск WebRTC клиента с новым ключом для P2P
+            val newSecretBytes = cryptoManager.getSharedSecretBytes()
+            if (newSecretBytes != null) {
+                webRtcClient?.cleanup()
+                webRtcClient = WebRTCSignalingClient(newSecretBytes, this)
+                webRtcClient?.connect()
+                Log.i(TAG, "WebRTC client restarted with new key after pairing")
+            }
+        }
+        
+        if (intent?.action == "ACTION_SEND_TEXT") {
+            val text = intent.getStringExtra("text")
+            if (text != null) {
+                sendText(text)
+            }
+        } else if (intent?.action == ShareActivity.ACTION_SHARE_DATA) {
+            val text = intent.getStringExtra(ShareActivity.EXTRA_TEXT)
+            val uris = intent.getStringArrayListExtra(ShareActivity.EXTRA_URIS)
+            if (uris != null && uris.isNotEmpty()) {
+                Log.i(TAG, "Received shared uris in onStartCommand: ${uris.size}")
+                for (u in uris) {
+                    val uri = android.net.Uri.parse(u)
+                    sendFileOrMedia(uri)
+                }
+            } else if (text != null) {
+                Log.i(TAG, "Received shared text in onStartCommand")
+                sendText(text)
+            }
+        }
+        
+        // Refresh NSD discovery
+        setupNsd()
+        
+        val notification = createNotification()
+        
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID, 
+                notification, 
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        return START_STICKY
+    }
+
+    private fun createNotification(): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AirPaste Active")
+            .setContentText("Sentinel is monitoring clipboard and media.")
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val serviceChannel = NotificationChannel(
+                CHANNEL_ID,
+                "Sentinel Service Channel",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Monitoring clipboard and media for AirPaste"
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(serviceChannel)
+        }
+    }
+
+    private fun updateProgressNotification(progress: Int, fileName: String) {
+        val cancelIntent = Intent(this, SentinelService::class.java).apply {
+            action = ACTION_CANCEL_TRANSFER
+        }
+        val cancelPendingIntent = android.app.PendingIntent.getService(
+            this, 0, cancelIntent, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Sending: $fileName")
+            .setContentText("$progress%")
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(true)
+            .setProgress(100, progress, false)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отменить", cancelPendingIntent)
+            .build()
+            
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun restoreDefaultNotification() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, createNotification())
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        super.onTimeout(startId, fgsType)
+        Log.w(TAG, "Foreground service timeout reached for type: $fgsType. Restarting as foreground...")
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            val notification = createNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            Log.i(TAG, "Foreground service restarted after timeout")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to restart foreground service after timeout, stopping", e)
+            stopSelf()
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? {
+        return null
+    }
+
+    override fun onDestroy() {
+        Log.d(TAG, "Service stopping...")
+        mediaSentinel?.stop()
+        logcatWatcher?.stop()
+        nsdHelper?.stopDiscovery()
+        handler.removeCallbacksAndMessages(null)
+        
+        // Release multicast lock
+        multicastLock?.let {
+            if (it.isHeld) {
+                it.release()
+                Log.i(TAG, "MulticastLock released")
+            }
+        }
+        
+        // Unregister network callback
+        networkCallback?.let {
+            try {
+                connectivityManager?.unregisterNetworkCallback(it)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error unregistering network callback", e)
+            }
+        }
+        
+        try {
+            unregisterReceiver(clipboardReceiver)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error unregistering receiver", e)
+        }
+        webRtcClient?.cleanup()
+        super.onDestroy()
+    }
+}
