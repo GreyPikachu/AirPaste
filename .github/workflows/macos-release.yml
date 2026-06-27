@@ -1,0 +1,36 @@
+name: macOS Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 'latest-stable'
+          
+      - name: Build macOS App
+        working-directory: macOS
+        run: |
+          xcodebuild -project AirPaste.xcodeproj -scheme AirPaste -configuration Release clean build CONFIGURATION_BUILD_DIR=${PWD}/build
+          
+      - name: Create DMG
+        run: |
+          hdiutil create -volname AirPaste -srcfolder macOS/build/AirPaste.app -ov -format UDZO AirPaste-macOS-${{ github.ref_name }}.dmg
+          
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v1
+        with:
+          files: AirPaste-macOS-${{ github.ref_name }}.dmg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
