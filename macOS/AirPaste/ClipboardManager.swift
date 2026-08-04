@@ -152,8 +152,15 @@ class ClipboardManager {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let dateString = formatter.string(from: Date())
-        let fileName = "Image_\(dateString).\(ext)"
-        let fileURL = savedDirURL.appendingPathComponent(fileName)
+        var fileName = "Image_\(dateString).\(ext)"
+        var fileURL = savedDirURL.appendingPathComponent(fileName)
+        
+        var counter = 1
+        while FileManager.default.fileExists(atPath: fileURL.path) {
+            fileName = "Image_\(dateString) (\(counter)).\(ext)"
+            fileURL = savedDirURL.appendingPathComponent(fileName)
+            counter += 1
+        }
         
         try? data.write(to: fileURL)
         
