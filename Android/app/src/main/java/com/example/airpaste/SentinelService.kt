@@ -444,12 +444,15 @@ class SentinelService : Service() {
                 // Fallback: send raw stream
                 Log.w(TAG, "Compression failed, falling back to raw stream for: $uri")
                 try {
-                    contentResolver.openInputStream(uri)?.use { inputStream ->
+                    val inputStream = contentResolver.openInputStream(uri)
+                    if (inputStream != null) {
                         val size = inputStream.available().toLong()
                         networkClient.sendStream(host, port, type, size, inputStream) {
                             onComplete?.invoke(it)
                         }
-                    } ?: run { onComplete?.invoke(false) }
+                    } else {
+                        onComplete?.invoke(false)
+                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to open media stream (fallback)", e)
                     onComplete?.invoke(false)

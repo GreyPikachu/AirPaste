@@ -68,13 +68,28 @@ class ShareActivity : Activity() {
     }
 
     private fun sendToService(text: String? = null, uris: ArrayList<String>? = null) {
-        val intent = Intent(ACTION_SHARE_DATA).apply {
-            `package` = packageName
+        val serviceIntent = Intent(this, SentinelService::class.java).apply {
+            action = ACTION_SHARE_DATA
             if (text != null) putExtra(EXTRA_TEXT, text)
-            if (uris != null) putStringArrayListExtra(EXTRA_URIS, uris)
+            if (uris != null && uris.isNotEmpty()) {
+                putStringArrayListExtra(EXTRA_URIS, uris)
+                
+                val clipData = android.content.ClipData.newRawUri("SharedMedia", Uri.parse(uris[0]))
+                for (i in 1 until uris.size) {
+                    clipData.addItem(android.content.ClipData.Item(Uri.parse(uris[i])))
+                }
+                this.clipData = clipData
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
-        sendBroadcast(intent)
-        Log.i(TAG, "Sent broadcast to SentinelService with shared data")
+        
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+        
+        Log.i(TAG, "Started SentinelService with shared data")
         Toast.makeText(this, "Отправка через AirPaste...", Toast.LENGTH_SHORT).show()
     }
 }
