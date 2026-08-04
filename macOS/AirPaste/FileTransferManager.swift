@@ -50,11 +50,14 @@ class FileTransferManager: ObservableObject {
             NotificationCenter.default.post(name: .transferDidStart, object: nil)
         }
         
-        let destinationURL = saveDirectory.appendingPathComponent(filename)
-        
-        // Ensure file does not exist or remove it
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try? FileManager.default.removeItem(at: destinationURL)
+        var destinationURL = saveDirectory.appendingPathComponent(filename)
+        var counter = 1
+        while FileManager.default.fileExists(atPath: destinationURL.path) {
+            let nameExt = (filename as NSString).pathExtension
+            let nameBase = (filename as NSString).deletingPathExtension
+            let newName = nameExt.isEmpty ? "\(nameBase) (\(counter))" : "\(nameBase) (\(counter)).\(nameExt)"
+            destinationURL = saveDirectory.appendingPathComponent(newName)
+            counter += 1
         }
         
         FileManager.default.createFile(atPath: destinationURL.path, contents: nil, attributes: nil)
