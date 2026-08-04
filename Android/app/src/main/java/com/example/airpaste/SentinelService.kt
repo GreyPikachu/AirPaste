@@ -246,13 +246,13 @@ class SentinelService : Service() {
         }
     }
 
-    private fun sendFileOrMedia(uri: android.net.Uri) {
+    private fun sendFileOrMedia(uri: android.net.Uri, onComplete: ((Boolean) -> Unit)? = null) {
         val mimeType = getMimeType(uri)
         Log.i(TAG, "sendFileOrMedia: uri=$uri, mimeType=$mimeType")
         if (mimeType?.startsWith("image/") == true) {
-            sendMedia(uri, isScreenshot = false)
+            sendMedia(uri, isScreenshot = false, onComplete = onComplete)
         } else {
-            sendFile(uri)
+            sendFile(uri, onComplete = onComplete)
         }
     }
 
@@ -300,7 +300,7 @@ class SentinelService : Service() {
         return Pair(name, size)
     }
 
-    private fun sendFile(uri: android.net.Uri) {
+    private fun sendFile(uri: android.net.Uri, onComplete: ((Boolean) -> Unit)? = null) {
         // ВАЖНО: Uri-разрешение живёт только пока обрабатывается Intent.
         // TCP-таймаут (2с) убивает разрешение раньше, чем срабатывает фоллбэк.
         // Решение: копируем файл в наш кэш СЕЙЧАС, пока разрешение есть.
@@ -311,6 +311,7 @@ class SentinelService : Service() {
             handler.post {
                 android.widget.Toast.makeText(this, "Не удалось прочитать файл", android.widget.Toast.LENGTH_LONG).show()
             }
+            onComplete?.invoke(false)
             return
         }
         val cachedUri = android.net.Uri.fromFile(cachedFile)
@@ -329,14 +330,16 @@ class SentinelService : Service() {
                         handler.post {
                             android.widget.Toast.makeText(this@SentinelService, "Локальная сеть недоступна, пробую P2P туннель...", android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        sendFileViaWebRTC(cachedFile, name, finalSize)
+                        sendFileViaWebRTC(cachedFile, name, finalSize, onComplete)
                     } else {
                         cachedFile.delete() // Очищаем кэш после успешной отправки
+                        onComplete?.invoke(true)
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to open cached file stream", e)
                 restoreDefaultNotification()
+                onComplete?.invoke(false)
             }
         } else {
             // Mac не найден в локальной сети — сразу пробуем WebRTC P2P
@@ -344,7 +347,7 @@ class SentinelService : Service() {
             handler.post {
                 android.widget.Toast.makeText(this, "Mac не в локальной сети, устанавливаю P2P туннель...", android.widget.Toast.LENGTH_SHORT).show()
             }
-            sendFileViaWebRTC(cachedFile, name, finalSize)
+            sendFileViaWebRTC(cachedFile, name, finalSize, onComplete)
         }
     }
 
@@ -355,7 +358,8 @@ class SentinelService : Service() {
     private fun copyUriToCache(uri: android.net.Uri, name: String): java.io.File? {
         return try {
             val cacheDir = java.io.File(cacheDir, "webrtc_queue").also { it.mkdirs() }
-            val dest = java.io.File(cacheDir, name.replace("/", "_"))
+            val uniquePrefix = java.util.UUID.randomUUID().toString().substring(0, 8)
+            val dest = java.io.File(cacheDir, "${uniquePrefix}_${name.replace("/", "_")}")
             contentResolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { output -> input.copyTo(output) }
             }
@@ -371,7 +375,7 @@ class SentinelService : Service() {
      * Этап 5: Отправка файла через WebRTC P2P туннель как фоллбэк.
      * Принимает уже скопированный File из кэша — разрешения не нужны.
      */
-    private fun sendFileViaWebRTC(cachedFile: java.io.File, name: String, size: Long) {
+    private fun sendFileViaWebRTC(cachedFile: java.io.File, name: String, size: Long, onComplete: ((Boolean) -> Unit)? = null) {
         val secretBytes = cryptoManager.getSharedSecretBytes()
         if (secretBytes == null) {
             Log.e(TAG, "WebRTC P2P failed: no pairing key available")
@@ -379,6 +383,7 @@ class SentinelService : Service() {
                 android.widget.Toast.makeText(this, "P2P недоступен: устройства не сопряжены", android.widget.Toast.LENGTH_LONG).show()
             }
             cachedFile.delete()
+            onComplete?.invoke(false)
             return
         }
 
@@ -405,12 +410,15 @@ class SentinelService : Service() {
                         Log.e(TAG, "WebRTC P2P transfer failed")
                         android.widget.Toast.makeText(this@SentinelService, "Файл не отправлен: P2P туннель не удалось установить", android.widget.Toast.LENGTH_LONG).show()
                     }
+                    onComplete?.invoke(success)
                 }
             }
-        )
+        ) ?: run {
+            onComplete?.invoke(false)
+        }
     }
 
-    private fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean) {
+    private fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean, onComplete: ((Boolean) -> Unit)? = null) {
         val (host, port) = getTargetHostAndPort()
         val type = if (isScreenshot) NetworkClient.TYPE_SCREENSHOT else NetworkClient.TYPE_IMAGE
         if (host != null && port != null) {
@@ -426,7 +434,10 @@ class SentinelService : Service() {
                         cloudRelay.send(type, compressed.bytes) { relaySuccess ->
                             if (relaySuccess) Log.i(TAG, "Image sent via Cloud Relay")
                             else Log.e(TAG, "Cloud Relay failed to send image")
+                            onComplete?.invoke(relaySuccess)
                         }
+                    } else {
+                        onComplete?.invoke(success)
                     }
                 }
             } else {
@@ -435,10 +446,13 @@ class SentinelService : Service() {
                 try {
                     contentResolver.openInputStream(uri)?.use { inputStream ->
                         val size = inputStream.available().toLong()
-                        networkClient.sendStream(host, port, type, size, inputStream)
-                    }
+                        networkClient.sendStream(host, port, type, size, inputStream) {
+                            onComplete?.invoke(it)
+                        }
+                    } ?: run { onComplete?.invoke(false) }
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to open media stream (fallback)", e)
+                    onComplete?.invoke(false)
                 }
             }
         } else if (cloudRelay.isAvailable) {
@@ -448,12 +462,15 @@ class SentinelService : Service() {
                 cloudRelay.send(type, compressed.bytes) { success ->
                     if (success) Log.i(TAG, "Media sent via Cloud Relay")
                     else Log.e(TAG, "Cloud Relay failed to send media")
+                    onComplete?.invoke(success)
                 }
             } else {
-                Log.e(TAG, "Cannot send media via Cloud Relay: compression failed")
+                Log.e(TAG, "Cannot send raw stream over Cloud Relay")
+                onComplete?.invoke(false)
             }
         } else {
-            Log.w(TAG, "Cannot send media: No receiver discovered and Cloud Relay unavailable")
+            Log.w(TAG, "No local receiver or Cloud Relay available for media")
+            onComplete?.invoke(false)
         }
     }
 
@@ -539,9 +556,26 @@ class SentinelService : Service() {
             val uris = intent.getStringArrayListExtra(ShareActivity.EXTRA_URIS)
             if (uris != null && uris.isNotEmpty()) {
                 Log.i(TAG, "Received shared uris in onStartCommand: ${uris.size}")
+                handler.post {
+                    android.widget.Toast.makeText(this, "Начало отправки ${uris.size} файлов...", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                
+                val totalFiles = uris.size
+                var successCount = 0
+                var failCount = 0
+                
                 for (u in uris) {
                     val uri = android.net.Uri.parse(u)
-                    sendFileOrMedia(uri)
+                    sendFileOrMedia(uri) { success ->
+                        if (success) successCount++ else failCount++
+                        if (successCount + failCount == totalFiles) {
+                            handler.post {
+                                val msg = if (failCount == 0) "Успешно отправлено $totalFiles файлов" else "Отправлено $successCount из $totalFiles. Ошибок: $failCount"
+                                android.widget.Toast.makeText(this@SentinelService, msg, android.widget.Toast.LENGTH_LONG).show()
+                                Log.i(TAG, "Batch transfer finished. $msg")
+                            }
+                        }
+                    }
                 }
             } else if (text != null) {
                 Log.i(TAG, "Received shared text in onStartCommand")

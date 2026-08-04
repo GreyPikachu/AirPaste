@@ -89,7 +89,7 @@ class NetworkClient {
         }
     }
 
-    fun sendStream(host: String, port: Int, type: Byte, size: Long, inputStream: InputStream) {
+    fun sendStream(host: String, port: Int, type: Byte, size: Long, inputStream: InputStream, onResult: ((Boolean) -> Unit)? = null) {
         executor.execute {
             var socket: Socket? = null
             try {
@@ -115,8 +115,10 @@ class NetworkClient {
                 outputStream.flush()
                 
                 Log.i(TAG, "Stream sent successfully: $totalSent bytes")
+                onResult?.invoke(true)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to stream data to $host:$port", e)
+                onResult?.invoke(false)
             } finally {
                 try {
                     inputStream.close()
