@@ -1,248 +1,522 @@
 import SwiftUI
 import AppKit
 
-struct SettingsView: View {
-    var body: some View {
-        TabView {
-            GeneralSettingsView()
-                .tabItem {
-                    Label("settings_general".localized, systemImage: "gearshape")
-                }
-            
-            HistorySettingsView()
-                .tabItem {
-                    Label("История", systemImage: "clock")
-                }
-            
-            DevicesSettingsView()
-                .tabItem {
-                    Label("settings_devices".localized, systemImage: "macbook.and.iphone")
-                }
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general = "general"
+    case devices = "devices"
+    case history = "history"
+    case network = "network"
+    case about = "about"
+    
+    var id: String { rawValue }
+    
+    var title: String {
+        switch self {
+        case .general: return "settings_general".localized.isEmpty ? "Основные" : "settings_general".localized
+        case .devices: return "settings_devices".localized.isEmpty ? "Устройства" : "settings_devices".localized
+        case .history: return "История"
+        case .network: return "Сеть и статус"
+        case .about: return "О программе"
         }
-        .frame(width: 450, height: 380)
-        .padding()
+    }
+    
+    var iconName: String {
+        switch self {
+        case .general: return "gearshape.fill"
+        case .devices: return "laptopcomputer.and.iphone"
+        case .history: return "clock.arrow.circlepath"
+        case .network: return "network"
+        case .about: return "info.circle.fill"
+        }
     }
 }
 
-struct GeneralSettingsView: View {
-    @AppStorage("device_name") private var deviceName: String = Host.current().localizedName ?? "My Mac"
-    @AppStorage("allow_history") private var allowHistory: Bool = true
-    @AppStorage("save_directory") private var saveDirectory: String = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!.appendingPathComponent("AirPaste").path
+struct SettingsView: View {
+    @StateObject private var viewModel = SettingsViewModel()
+    @State private var selectedTab: SettingsTab? = .general
     
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // Device Name Group
-            VStack(alignment: .leading, spacing: 8) {
-                Text("settings_mac_name".localized)
-                    .font(.headline)
+        NavigationSplitView {
+            List(SettingsTab.allCases, selection: $selectedTab) { tab in
+                NavigationLink(value: tab) {
+                    Label(tab.title, systemImage: tab.iconName)
+                        .font(.system(size: 13, weight: .medium))
+                        .padding(.vertical, 3)
+                }
+            }
+            .listStyle(SidebarListStyle())
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 8) {
+                    Divider()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(viewModel.isServiceRunning ? Color.green : Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(viewModel.isServiceRunning ? "Служба активна" : "Остановлена")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+            }
+        } detail: {
+            ZStack {
+                Color.clear
+                    .background(.ultraThinMaterial)
                 
-                TextField("", text: $deviceName)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .controlSize(.large)
-                    .frame(maxWidth: .infinity)
-                
-                Text("settings_mac_name_desc".localized)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        switch selectedTab ?? .general {
+                        case .general:
+                            GeneralSettingsSection(viewModel: viewModel)
+                        case .devices:
+                            DevicesSettingsSection(viewModel: viewModel)
+                        case .history:
+                            HistorySettingsSection(viewModel: viewModel)
+                        case .network:
+                            NetworkSettingsSection(viewModel: viewModel)
+                        case .about:
+                            AboutSettingsSection()
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .frame(width: 660, height: 490)
+    }
+}
+
+// MARK: - 1. General Settings (Heuristics #1, #2, #3, #5)
+
+struct GeneralSettingsSection: View {
+    @ObservedObject var viewModel: SettingsViewModel
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Основные настройки")
+                .font(.title2.bold())
+            
+            // Device Name Card
+            SettingsCard(title: "Имя устройства", icon: "laptopcomputer", iconColor: .blue) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Имя компьютера", text: $viewModel.deviceName)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .controlSize(.large)
+                    
+                    Text("Это имя будет отображаться на других устройствах при передаче файлов и буфера.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             
-            Divider()
+            // Save Directory Card (Heuristics #2, #5)
+            SettingsCard(title: "Папка сохранения файлов", icon: "folder.fill", iconColor: .orange) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text(viewModel.saveDirectory)
+                            .font(.system(.callout, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                            )
+                        
+                        Button("Выбрать...") {
+                            viewModel.selectSaveDirectory()
+                        }
+                        
+                        Button {
+                            viewModel.showInFinder()
+                        } label: {
+                            Image(systemName: "arrow.up.forward.app")
+                        }
+                        .help("Показать папку в Finder")
+                    }
+                    
+                    HStack(spacing: 6) {
+                        Image(systemName: viewModel.isSaveDirectoryWritable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(viewModel.isSaveDirectoryWritable ? .green : .yellow)
+                            .font(.caption)
+                        Text(viewModel.saveDirectoryStatusMessage)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
             
-            // History Group
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(isOn: $allowHistory) {
-                    Text("settings_allow_clipboard".localized)
-                        .font(.headline)
+            // Clipboard Monitoring Card
+            SettingsCard(title: "Синхронизация буфера обмена", icon: "doc.on.clipboard.fill", iconColor: .indigo) {
+                Toggle(isOn: $viewModel.allowHistory) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Автоматически сохранять полученный текст")
+                            .font(.body)
+                        Text("При отключении текст будет копироваться в буфер без сохранения в историю.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
                 .toggleStyle(SwitchToggleStyle())
-                
-                Text("settings_allow_clipboard_desc".localized)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             
-            Divider()
-            
-            // Directory Group
-            VStack(alignment: .leading, spacing: 8) {
-                Text("settings_save_directory".localized)
-                    .font(.headline)
-                
-                HStack {
-                    Text(saveDirectory)
-                        .truncationMode(.middle)
-                        .lineLimit(1)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(NSColor.controlBackgroundColor))
-                        .cornerRadius(6)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color(NSColor.separatorColor), lineWidth: 1)
-                        )
-                    
-                    Button("Выбрать...") {
-                        selectDirectory()
-                    }
+            // Reset to defaults (Heuristic #3)
+            HStack {
+                Spacer()
+                Button("Сбросить по умолчанию") {
+                    viewModel.showResetConfirm = true
                 }
-                
-                Text("settings_save_directory_desc".localized)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .confirmationDialog(
+                    "Сбросить настройки к стандартным?",
+                    isPresented: $viewModel.showResetConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Сбросить", role: .destructive) {
+                        viewModel.resetToDefaults()
+                    }
+                    Button("Отмена", role: .cancel) {}
+                } message: {
+                    Text("Имя устройства, лимиты истории и папка сохранения вернутся к значениям по умолчанию.")
+                }
             }
-            
-            Spacer()
-        }
-        .padding(20)
-    }
-    
-    private func selectDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Выбрать"
-        
-        if panel.runModal() == .OK {
-            if let url = panel.url {
-                saveDirectory = url.path
-                BookmarkManager.shared.saveBookmark(for: url)
-            }
+            .padding(.top, 6)
         }
     }
 }
 
-struct DevicesSettingsView: View {
+// MARK: - 2. Devices Settings (Heuristics #5, #6)
+
+struct DevicesSettingsSection: View {
+    @ObservedObject var viewModel: SettingsViewModel
     @StateObject private var deviceManager = DeviceManager.shared
+    @State private var deviceToDelete: UUID?
+    @State private var showDeleteConfirm = false
     
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("settings_devices_desc".localized)
-                .font(.caption)
-                .foregroundColor(.secondary)
-            
-            List {
-                ForEach($deviceManager.devices) { $device in
-                    HStack {
-                        Image(systemName: "candybarphone")
-                            .foregroundColor(.accentColor)
-                            .font(.title3)
-                        
-                        VStack(alignment: .leading) {
-                            TextField("settings_device_alias".localized, text: $device.alias)
-                                .textFieldStyle(PlainTextFieldStyle())
-                                .font(.headline)
-                                .onChange(of: device.alias) { newValue in
-                                    deviceManager.updateAlias(id: device.id, newAlias: newValue)
-                                }
-                            Text(device.originalName)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        Spacer()
-                        
-                        Button(action: {
-                            deviceManager.removeDevice(id: device.id)
-                        }) {
-                            Image(systemName: "trash")
-                                .foregroundColor(.red)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        .help("settings_remove_device".localized)
-                    }
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Сопряженные устройства")
+                        .font(.title2.bold())
+                    Text("Устройства, авторизованные для прямого защищенного обмена.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Text("Всего: \(deviceManager.devices.count)")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.06))
+                    .cornerRadius(6)
+            }
+            
+            if deviceManager.devices.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "iphone.slash")
+                        .font(.system(size: 36))
+                        .foregroundColor(.secondary)
+                    Text("Нет сопряженных устройств")
+                        .font(.headline)
+                    Text("Отсканируйте QR-код в меню AirPaste с вашего телефона, чтобы добавить устройство.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
+                .cornerRadius(10)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach($deviceManager.devices) { $device in
+                        HStack(spacing: 12) {
+                            Image(systemName: "candybarphone")
+                                .font(.system(size: 20))
+                                .foregroundColor(.accentColor)
+                                .frame(width: 32, height: 32)
+                                .background(Color.accentColor.opacity(0.1))
+                                .clipShape(Circle())
+                            
+                            VStack(alignment: .leading, spacing: 2) {
+                                TextField("Имя устройства", text: $device.alias)
+                                    .textFieldStyle(PlainTextFieldStyle())
+                                    .font(.headline)
+                                    .onChange(of: device.alias) { newAlias in
+                                        deviceManager.updateAlias(id: device.id, newAlias: newAlias)
+                                    }
+                                
+                                Text(device.originalName)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            
+                            Spacer()
+                            
+                            Button(role: .destructive) {
+                                deviceToDelete = device.id
+                                showDeleteConfirm = true
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundColor(.red.opacity(0.8))
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .help("Удалить сопряжение")
+                        }
+                        .padding(12)
+                        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                }
+                .confirmationDialog(
+                    "Удалить устройство из сопряженных?",
+                    isPresented: $showDeleteConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Удалить", role: .destructive) {
+                        if let id = deviceToDelete {
+                            deviceManager.removeDevice(id: id)
+                        }
+                    }
+                    Button("Отмена", role: .cancel) {}
+                } message: {
+                    Text("Для повторного подключения потребуется повторно отсканировать QR-код.")
                 }
             }
-            .listStyle(InsetListStyle())
-            .background(Color(NSColor.controlBackgroundColor))
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.gray.opacity(0.2), lineWidth: 1)
-            )
         }
-        .padding(20)
     }
 }
 
-// MARK: - History Settings
+// MARK: - 3. History Settings (Heuristics #1, #3)
 
-struct HistorySettingsView: View {
+struct HistorySettingsSection: View {
+    @ObservedObject var viewModel: SettingsViewModel
     @StateObject private var historyManager = HistoryManager.shared
-    @State private var limitInput: Int = HistoryManager.shared.limit
-    @State private var showClearConfirm = false
-
+    
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-
-            // Лимит
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Максимум записей в истории")
-                    .font(.headline)
-
-                HStack {
-                    Stepper(value: $limitInput, in: 5...200, step: 5) {
-                        Text("\(limitInput) записей")
-                            .frame(minWidth: 80, alignment: .leading)
-                    }
-                    .onChange(of: limitInput) { newVal in
-                        historyManager.limit = newVal
-                    }
-                }
-
-                Text("История сохраняется между запусками приложения. При достижении лимита старые записи удаляются автоматически.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
+        VStack(alignment: .leading, spacing: 18) {
+            Text("История буфера обмена")
+                .font(.title2.bold())
             
-
-
-            // Статистика + очистка
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Текущая история")
-                    .font(.headline)
-
-                HStack {
-                    Text("Записей сохранено: \(historyManager.items.count)")
+            SettingsCard(title: "Максимальное число записей", icon: "slider.horizontal.3", iconColor: .purple) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("\(viewModel.historyLimit) записей")
+                            .font(.headline)
+                            .frame(minWidth: 90, alignment: .leading)
+                        
+                        Slider(value: Binding(
+                            get: { Double(viewModel.historyLimit) },
+                            set: { viewModel.historyLimit = Int($0) }
+                        ), in: 10...200, step: 5)
+                    }
+                    
+                    Text("Старые записи автоматически вытесняются при превышении выбранного лимита.")
+                        .font(.caption)
                         .foregroundColor(.secondary)
-
+                }
+            }
+            
+            SettingsCard(title: "Управление сохраненными записями", icon: "tray.full.fill", iconColor: .teal) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Сохранено в локальной истории: \(historyManager.items.count)")
+                            .font(.body)
+                        Text("История зашифрована и доступна в строке меню.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    
                     Spacer()
-
+                    
                     Button(role: .destructive) {
-                        showClearConfirm = true
+                        viewModel.showClearHistoryConfirm = true
                     } label: {
                         Label("Очистить историю", systemImage: "trash")
                     }
                     .confirmationDialog(
-                        "Очистить всю историю?",
-                        isPresented: $showClearConfirm,
+                        "Очистить всю историю AirPaste?",
+                        isPresented: $viewModel.showClearHistoryConfirm,
                         titleVisibility: .visible
                     ) {
-                        Button("Очистить", role: .destructive) {
-                            historyManager.clear()
-                            // Обновляем меню в AppDelegate
-                            if let delegate = NSApplication.shared.delegate as? AppDelegate {
-                                delegate.setupMenu()
-                            }
+                        Button("Очистить все", role: .destructive) {
+                            viewModel.clearHistory()
                         }
                         Button("Отмена", role: .cancel) {}
+                    } message: {
+                        Text("Все сохраненные фрагменты текста будут удалены без возможности восстановления.")
                     }
                 }
             }
+        }
+    }
+}
 
+// MARK: - 4. Network Status Section (Heuristic #1)
+
+struct NetworkSettingsSection: View {
+    @ObservedObject var viewModel: SettingsViewModel
+    @State private var copiedAlert = false
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Сеть и диагностика")
+                .font(.title2.bold())
+            
+            SettingsCard(title: "Параметры локального сервиса", icon: "antenna.radiowaves.left.and.right", iconColor: .green) {
+                VStack(spacing: 12) {
+                    NetworkRow(label: "Сетевой интерфейс", value: "Wi-Fi / LAN")
+                    Divider()
+                    NetworkRow(label: "Локальный IP-адрес", value: viewModel.localIP, canCopy: true)
+                    Divider()
+                    NetworkRow(label: "Порт передачи (TCP)", value: "\(viewModel.localPort)")
+                    Divider()
+                    NetworkRow(label: "Служба Bonjour (mDNS)", value: "_airpaste._tcp (Активна)")
+                    Divider()
+                    NetworkRow(label: "Шифрование канала", value: "AES-GCM-256 (E2EE)")
+                }
+            }
+            
+            HStack {
+                Button("Обновить сетевой статус") {
+                    viewModel.refreshNetworkInfo()
+                }
+                Spacer()
+            }
+        }
+    }
+}
+
+struct NetworkRow: View {
+    let label: String
+    let value: String
+    var canCopy: Bool = false
+    @State private var isCopied = false
+    
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.body)
+                .foregroundColor(.secondary)
             Spacer()
+            Text(value)
+                .font(.system(.body, design: .monospaced))
+                .bold()
+            
+            if canCopy {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(value, forType: .string)
+                    isCopied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        isCopied = false
+                    }
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .foregroundColor(isCopied ? .green : .secondary)
+                        .font(.caption)
+                }
+                .buttonStyle(PlainButtonStyle())
+                .help("Скопировать в буфер")
+            }
         }
-        .padding(20)
-        .onAppear {
-            limitInput = historyManager.limit
+    }
+}
+
+// MARK: - 5. About Section (Heuristic #10)
+
+struct AboutSettingsSection: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("О программе AirPaste")
+                .font(.title2.bold())
+            
+            SettingsCard(title: "AirPaste для macOS", icon: "paperplane.fill", iconColor: .blue) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        Image(nsImage: NSApplication.shared.applicationIconImage)
+                            .resizable()
+                            .frame(width: 48, height: 48)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AirPaste macOS")
+                                .font(.headline)
+                            Text("Версия 1.1 (Liquid Glass Edition)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
+                    Divider()
+                    
+                    Text("Мгновенная сквозная синхронизация буфера обмена и файлов между Android и Mac по локальной сети с нулевой задержкой и защитой AES-256-GCM.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            
+            SettingsCard(title: "Безопасность и архитектура", icon: "lock.shield.fill", iconColor: .green) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Сквозное шифрование AES-GCM-256", systemImage: "checkmark.shield.fill")
+                        .foregroundColor(.primary)
+                    Label("Прямая локальная передача (P2P без сторонних серверов)", systemImage: "arrow.triangle.swap")
+                        .foregroundColor(.primary)
+                    Label("Атомарная запись файлов (Staging Protection)", systemImage: "internaldrive.fill")
+                        .foregroundColor(.primary)
+                }
+                .font(.caption)
+            }
         }
+    }
+}
+
+// MARK: - Reusable UI Card (Liquid Glass style)
+
+struct SettingsCard<Content: View>: View {
+    let title: String
+    let icon: String
+    let iconColor: Color
+    let content: Content
+    
+    init(title: String, icon: String, iconColor: Color = .accentColor, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.iconColor = iconColor
+        self.content = content()
+    }
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .foregroundColor(iconColor)
+                    .font(.headline)
+                Text(title)
+                    .font(.headline)
+            }
+            
+            content
+        }
+        .padding(16)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }

@@ -6,24 +6,35 @@ struct ActiveTransfersView: View {
     
     var body: some View {
         if !transferManager.activeTransfers.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Активные загрузки:")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundColor(.accentColor)
+                        .font(.caption)
+                    Text("Активные передачи:")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
                 
                 ForEach(transferManager.activeTransfers) { transfer in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(transfer.filename)
-                                .font(.system(size: 13))
+                                .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(transfer.filename)
                             Spacer(minLength: 0)
+                            
+                            if transfer.expectedSize > 0 {
+                                Text("\(ByteCountFormatter.string(fromByteCount: transfer.receivedSize, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: transfer.expectedSize, countStyle: .file))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
                         }
-                        .frame(maxWidth: 290)
                         
                         HStack(spacing: 8) {
                             ProgressView(value: transfer.progress)
@@ -31,24 +42,30 @@ struct ActiveTransfersView: View {
                                 .frame(maxWidth: .infinity)
                             
                             Text("\(Int(transfer.progress * 100))%")
-                                .font(.system(size: 11))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.secondary)
                                 .frame(width: 35, alignment: .trailing)
                             
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(.secondary)
-                                .font(.system(size: 14))
-                                .frame(width: 20, height: 20)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
+                            Button {
+                                withAnimation {
                                     transferManager.cancelTransfer(id: transfer.id)
                                 }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary.opacity(0.8))
+                                    .font(.system(size: 14))
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .help("Отменить передачу")
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
+                    .padding(8)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
+                    .cornerRadius(6)
+                    .padding(.horizontal, 8)
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: transferManager.activeTransfers.count)
         } else {
             EmptyView()
         }

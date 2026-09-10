@@ -1,0 +1,66 @@
+# Progress & Status: AirPaste
+
+## 1. Что УЖЕ реализовано и работает (Verified Status)
+
+### Базовый функционал и компиляция
+- [x] **Полная сборка проектов:** Оба проекта компилируются без ошибок на чистом коммите `7810b3c` (`./build_android.sh` — SUCCESSFUL, `xcodebuild` — BUILD SUCCEEDED).
+- [x] **Сквозное шифрование (E2EE):** AES-256-GCM в `CryptoManager.kt` (Android) и `SecurityManager.swift` (macOS). Полная совместимость wire-формата пакетов.
+- [x] **Скрытый перехват буфера на Android 10–15:** Связка `ClipboardSentinel` (Accessibility) + `LogcatWatcher` (чтение системного лога отказа) + `ClipboardReaderActivity` (прозрачное окно для легального фокуса).
+- [x] **Автоматический перехват скриншотов:** `MediaSentinel` отслеживает изменения в `MediaStore.Images` и идентифицирует скриншоты по ключевому слову `Screenshot` в пути.
+- [x] **In-Memory оптимизация медиа:** `ImageCompressor.kt` быстро сжимает изображения в WebP (качество 60) с масштабированием до 1600px без промежуточной записи на диск.
+- [x] **Пакетная передача файлов (Android Share Sheet):** `ShareActivity.kt` передает временные разрешения ОС через `ClipData` и флаг `FLAG_GRANT_READ_URI_PERMISSION`, предотвращая сбои при отзыве разрешений у неактивного приложения.
+- [x] **Защита от перезаписи одинаковых файлов на Mac:** `FileTransferManager.swift` и `ClipboardManager.swift` инкрементируют имена `(1)`, `(2)` при коллизиях.
+- [x] **macOS Menu Bar интерфейс:** Выпадающее меню со статусом сети, последними элементами истории, ссылкой на папку загрузок и анимацией иконки самолетика.
+- [x] **Окно истории буфера обмена (macOS):** `HistoryWindowView.swift` с превью скриншотов, сниппетами текста и синхронизацией с файловой системой (`cleanupMissingFiles`).
+- [x] **Плитка быстрых настроек:** `SentinelTileService.kt` для мгновенной паузы синхронизации из шторки уведомлений Android.
+- [x] **Локальное обнаружение:** `NsdHelper.kt` находит Bonjour-сервис `_airpaste._tcp` и извлекает IP/порт.
+- [x] **Резервные каналы:** 
+  - WebRTC P2P туннель (`WebRTCSignalingClient.kt` / `WebRTCManager.swift`) через Firestore сигналинг.
+  - Резервный Cloud Relay через документ `airpaste/{roomId}` в Firestore.
+
+---
+
+## 2. Выявленные уязвимости и технический долг (Результаты Red-Team аудита)
+
+### Критические уязвимости (P0 — Security & Stability)
+1. **Передача файлов в открытом виде по Wi-Fi (Cleartext Wire Leak):** `NetworkClient.sendFileStream` передавал байты без шифрования (`TYPE_FILE = 0x04`). Требуется внедрение `TYPE_FILE_ENCRYPTED = 0x14` с нарезкой на чанки по 64 КБ с независимым Nonce.
+2. **Хранение мастер-ключа в открытом виде (Plaintext Key Persistence):** `SecurityManager.swift` пишет ключ в `UserDefaults.plist`, а `CryptoManager.kt` — в незашифрованный `shared_prefs/airpaste_crypto.xml`. Необходима миграция в macOS Keychain и AndroidKeyStore.
+3. **Deadlock и блокировка UI на macOS:** `FileTransferManager.swift` вызывал `DispatchQueue.main.sync` внутри коллбэков, а `NetworkService.swift` слушал сокет на `queue: .main`. Требуется перенос сетевого ввода-вывода на фоновую очередь `DispatchQueue(qos: .userInitiated)`.
+4. **Уязвимость Path Traversal в имени файла:** Отсутствие санитизации `filename` в `FileTransferManager.swift` и `WebRTCManager.swift`. Требуется нормализация через `.lastPathComponent`.
+5. **Вечное зависание сокетов при обрыве TCP:** В `NetworkClient.kt` отсутствовал `socket.soTimeout`, что приводило к бессрочной блокировке единственного потока `newSingleThreadExecutor`. Требуется `socket.soTimeout = 10000`.
+
+### Архитектурные узкие места (P1 — Performance & Architecture)
+6. **Аномалия задержки и буферизации по 1 КБ:** Работа алгоритма Нагла на неотконфигурированном сокете. Устраняется через `socket.tcpNoDelay = true` и буферы `SO_SNDBUF`/`SO_RCVBUF` по 64 КБ.
+7. **Гонки параллельной пакетной отправки:** В `SentinelService.kt` цикл `for` запускал конкурентные стримы без очереди, забивая диск и память. Требуется строгая последовательная очередь `Channel(capacity = UNLIMITED)` с `concurrency = 1`.
+8. **Паразитный дисковый I/O в `copyUriToCache`:** Копирование 50 МБ файлов во временный каталог на флеш-память перед отправкой. Устраняется прямым стримингом из `ContentResolver.openInputStream()`.
+9. **Однонаправленность:** В коде на `main` реализована отправка только Android -> macOS. Отсутствует сервер на Android и клиент на Mac.
+10. **Нестабильность и оверинжиниринг WebRTC:** Долгий ICE-хендшейк (до 20 с), разрывы SCTP и тяжелый бинарный вес (60 МБ). Рекомендован полный отказ от WebRTC в пользу прямого нативного TCP (mDNS) с быстрым облачным фоллбэком.
+
+---
+
+## 4. Реализация TASK-013 (Ветка `feature/transfer-resilience-and-settings-redesign`)
+* **Дата реализации:** 2026-09-10
+* **Базовый коммит:** `7810b3c` (помечен тегом `local-transfer-stable-7810b3c`).
+* **Реализованные компоненты:**
+  1. **Ликвидация бага зависшей загрузки в `FileTransferManager.swift`:**
+     - Добавлены таблицы активных ресурсов: `activeConnections: [UUID: NWConnection]`, `activeFileHandles: [UUID: FileHandle]`, `activeStagingURLs: [UUID: URL]`, `activeWatchdogs: [UUID: DispatchWorkItem]`.
+     - Метод `cancelTransfer(id:)` переведен на выделенную очередь `transferQueue`: мгновенно вызывает `conn.cancel()`, закрывает дескриптор файла, удаляет временный файл `.airpaste_staging` и очищает UI за < 2 мс.
+     - Внедрен 15-секундный Idle Watchdog: автоматический сброс соединения при отсутствии чанков > 15 секунд с уведомлением пользователя.
+     - Устранен скрытый дедлок: удален блокирующий вызов `DispatchQueue.main.sync` из `isTransferCancelled`.
+     - Внедрен двухфазный коммит (Staging `.part`): файлы пишутся во временный скрытый файл и перемещаются атомарно только при 100% успехе.
+  2. **Изоляция архитектуры (MVVM):**
+     - Создан класс `SettingsViewModel.swift`, оборачивающий все настройки и сервисы (`BookmarkManager`, `DeviceManager`, `HistoryManager`, `UserDefaults`) без прямого доступа из View к сокетам или криптографии.
+  3. **Редизайн `SettingsView.swift` по 10 эвристикам Нильсона:**
+     - Архитектура на базе `NavigationSplitView` со стилем Liquid Glass (`.ultraThinMaterial`, тонкие контуры, иерархические SF Symbols).
+     - 5 разделов: Основные, Устройства, История, Сеть и статус, О программе.
+     - Закрыты эвристики: видимость статуса системы (живые индикаторы IP/mDNS/порта), соответствие реальному миру (кнопка «Показать в Finder», `ByteCountFormatter`), свобода и контроль (сброс настроек по умолчанию, подтверждения очистки), предотвращение ошибок (проверка прав на запись в директорию `isWritableFile`).
+  4. **Обновление `ActiveTransfersView.swift`:**
+     - Индикация переданных байт в реальном времени, плавная анимация появления/исчезновения плашки, кнопка отмены `xmark.circle.fill`.
+* **Краевые случаи и защита (Try-Catch):**
+  - Обернуты все вызовы `try fileHandle.write(contentsOf:)`, `try fileHandle.close()`, `try FileManager.default.removeItem`, `try FileManager.default.moveItem`.
+  - Защита от дедлоков и гонок при одновременной отмене и приходе EOF.
+* **Статус тестирования и сборки:**
+  - QA Tester выполнил чистую сборку `xcodebuild -project macOS/AirPaste.xcodeproj -scheme AirPaste -configuration Debug clean build CODE_SIGNING_ALLOWED=NO`.
+  - Результат: **BUILD SUCCEEDED**, код выхода 0. Все модули скомпилированы и согласованы.
+
+

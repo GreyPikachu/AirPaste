@@ -1,0 +1,39 @@
+# Active Context: AirPaste
+
+## 1. Текущее состояние репозитория
+* **Активная ветка:** `main`
+* **Текущий коммит:** `7810b3c` (*Fix image overwrite on Mac for batch transfer*, 4 августа 2026).
+* **Состояние рабочей директории:** Чистая (`working tree clean`).
+* **Статус компиляции:** 
+  * Android: `BUILD SUCCESSFUL in 33s` (скрипт `./build_android.sh`).
+  * macOS: `** BUILD SUCCEEDED **` (`xcodebuild`).
+* **Резервная ветка с новым гибридным движком:** `feature/hybrid-network-engine` (содержит реализацию Ktor Sockets и чанкового шифрования).
+
+---
+
+## 2. Контекст последних решений пользователя
+* Пользователь выразил усталость от поломок и нестабильности, возникших в процессе экспериментов с принудительным WebRTC и попытками переписывания сети.
+* Было принято решение: **надёжно зафиксировать и сохранить всё новое в отдельную ветку**, вернуть `main` в проверенный рабочий коммит, в котором уже исправлены баги шаринга, но ещё нет нестабильных сетевых мутаций, и составить исчерпывающую документацию проекта в `Memory Bank`.
+
+---
+
+## 3. Итоги мозгового штурма Swarm 2.0 и Активный фокус
+Сессия глубокого аудита завершена тремя субагентами:
+* 🏛 [`round_1_architect.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/brainstorms/session_01_repo_audit/round_1_architect.md) (Архитектура AirWire v2, DTO, двунаправленный обмен, EchoGuard).
+* 🛡 [`round_1_critic.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/brainstorms/session_01_repo_audit/round_1_critic.md) (Вскрыто 10 критических уязвимостей, включая передачу файлов открытым текстом и хранение ключей в открытом виде).
+* ⚡️ [`round_1_pragmatist.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/brainstorms/session_01_repo_audit/round_1_pragmatist.md) (KISS-решения: `TCP_NODELAY`, 64 КБ буферы, устранение 1-КБ аномалии, отказ от WebRTC).
+
+### Текущий активный фокус (Active Focus):
+1. **TASK-013 (macOS UI/UX и Отказоустойчивость передачи):**
+   * **Статус:** Код написан Разработчиком (Coder). Ожидает запуска Агента-Тестировщика (QA Tester).
+   * **Ветка:** `feature/transfer-resilience-and-settings-redesign` (базовый коммит `7810b3c` с тегом `local-transfer-stable-7810b3c`).
+   * **Реализовано:**
+     - Устранение бага зависшей загрузки в `FileTransferManager.swift` (отмена `NWConnection`, закрытие `FileHandle`, 15с Watchdog, Staging `.part`, удаление дедлока `DispatchQueue.main.sync`).
+     - Создание `SettingsViewModel.swift` (чистая изоляция UI от бэкенда).
+     - Полный редизайн `SettingsView.swift` по 10 эвристикам Нильсона и Liquid Glass на `NavigationSplitView`.
+     - Обновление `ActiveTransfersView.swift` (индикация байт, плавная анимация, кнопка отмены).
+2. **Следующий шаг:** Переключение на маску **Тестировщика (QA Tester)** для проверки компиляции и регрессий.
+
+
+
+

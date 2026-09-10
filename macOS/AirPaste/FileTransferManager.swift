@@ -25,6 +25,14 @@ class FileTransferManager: ObservableObject {
     
     private var lastUIUpdate: [UUID: Date] = [:]
     
+    // Active session tracking for cancellation and cleanup
+    private var activeConnections: [UUID: NWConnection] = [:]
+    private var activeFileHandles: [UUID: FileHandle] = [:]
+    private var activeStagingURLs: [UUID: URL] = [:]
+    private var activeDestinationURLs: [UUID: URL] = [:]
+    private var activeWatchdogs: [UUID: DispatchWorkItem] = [:]
+    private let transferQueue = DispatchQueue(label: "com.gp.AirPaste.transferQueue", qos: .userInitiated)
+    
     private var saveDirectory: URL {
         if let bookmarkedUrl = BookmarkManager.shared.restoreBookmark() {
             if !FileManager.default.fileExists(atPath: bookmarkedUrl.path) {
@@ -60,14 +68,38 @@ class FileTransferManager: ObservableObject {
             counter += 1
         }
         
-        FileManager.default.createFile(atPath: destinationURL.path, contents: nil, attributes: nil)
-        guard let fileHandle = try? FileHandle(forWritingTo: destinationURL) else {
-            logger.error("Failed to open file handle for writing: \(destinationURL.path)")
+        // Staging file for Two-Phase Atomic Commit
+        let stagingURL = saveDirectory.appendingPathComponent(".\(filename).airpaste_staging_\(transfer.id.uuidString)")
+        FileManager.default.createFile(atPath: stagingURL.path, contents: nil, attributes: nil)
+        guard let fileHandle = try? FileHandle(forWritingTo: stagingURL) else {
+            logger.error("Failed to open file handle for writing: \(stagingURL.path)")
             connection.cancel()
+            DispatchQueue.main.async {
+                self.activeTransfers.removeAll { $0.id == transfer.id }
+            }
             return
         }
         
+        transferQueue.async {
+            self.activeConnections[transfer.id] = connection
+            self.activeFileHandles[transfer.id] = fileHandle
+            self.activeStagingURLs[transfer.id] = stagingURL
+            self.activeDestinationURLs[transfer.id] = destinationURL
+            self.resetWatchdog(for: transfer.id, filename: filename)
+        }
+        
         receiveChunk(connection: connection, transferId: transfer.id, fileHandle: fileHandle, expectedSize: expectedSize, receivedSize: 0)
+    }
+    
+    private func resetWatchdog(for transferId: UUID, filename: String) {
+        activeWatchdogs[transferId]?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.logger.warning("Transfer watchdog triggered for: \(filename) (15s idle timeout)")
+            self.cancelTransfer(id: transferId, reason: "Таймаут соединения (15с)")
+        }
+        activeWatchdogs[transferId] = watchdog
+        transferQueue.asyncAfter(deadline: .now() + 15.0, execute: watchdog)
     }
     
     private func receiveChunk(connection: NWConnection, transferId: UUID, fileHandle: FileHandle, expectedSize: Int64, receivedSize: Int64) {
@@ -93,10 +125,12 @@ class FileTransferManager: ObservableObject {
     }
     
     private func handleReceivedData(content: Data?, isComplete: Bool, error: NWError?, connection: NWConnection, transferId: UUID, fileHandle: FileHandle, expectedSize: Int64, receivedSize: Int64) {
-        // Check if cancelled
-        if self.isTransferCancelled(id: transferId) {
-            self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
-            return
+        // Reset watchdog on each received packet
+        transferQueue.async { [weak self] in
+            guard let self = self, self.activeConnections[transferId] != nil else { return }
+            if let transfer = self.activeTransfers.first(where: { $0.id == transferId }) {
+                self.resetWatchdog(for: transferId, filename: transfer.filename)
+            }
         }
         
         var newReceivedSize = receivedSize
@@ -116,7 +150,7 @@ class FileTransferManager: ObservableObject {
             
             let now = Date()
             let lastUpdate = self.lastUIUpdate[transferId] ?? .distantPast
-            if now.timeIntervalSince(lastUpdate) > 0.05 || newReceivedSize >= expectedSize {
+            if now.timeIntervalSince(lastUpdate) > 0.1 || newReceivedSize >= expectedSize {
                 self.lastUIUpdate[transferId] = now
                 DispatchQueue.main.async {
                     if let index = self.activeTransfers.firstIndex(where: { $0.id == transferId }) {
@@ -142,55 +176,90 @@ class FileTransferManager: ObservableObject {
     }
     
     private func finishTransfer(transferId: UUID, fileHandle: FileHandle, connection: NWConnection, success: Bool) {
-        do {
-            if #available(macOS 10.15, *) {
-                try fileHandle.close()
-            } else {
-                fileHandle.closeFile()
+        transferQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeWatchdogs[transferId]?.cancel()
+            self.activeWatchdogs.removeValue(forKey: transferId)
+            self.activeConnections.removeValue(forKey: transferId)
+            self.activeFileHandles.removeValue(forKey: transferId)
+            let stagingURL = self.activeStagingURLs.removeValue(forKey: transferId)
+            let destinationURL = self.activeDestinationURLs.removeValue(forKey: transferId)
+            
+            do {
+                if #available(macOS 10.15, *) {
+                    try fileHandle.close()
+                } else {
+                    fileHandle.closeFile()
+                }
+            } catch {
+                self.logger.error("Error closing file handle: \(error.localizedDescription)")
             }
-        } catch {
-            logger.error("Error closing file handle: \(error.localizedDescription)")
-        }
-        
-        self.lastUIUpdate.removeValue(forKey: transferId)
-        
-        DispatchQueue.main.async {
-            if let index = self.activeTransfers.firstIndex(where: { $0.id == transferId }) {
-                let filename = self.activeTransfers[index].filename
-                self.activeTransfers.remove(at: index)
-                
-                if success {
-                    let destinationURL = self.saveDirectory.appendingPathComponent(filename)
-                    NotificationCenter.default.post(name: .didUpdateClipboardHistory, object: HistoryItem(text: "Файл: \(filename)", fileURL: destinationURL))
-                    self.showNotification(title: "Файл получен", body: filename)
-                } else if !self.isTransferCancelled(id: transferId) {
-                    self.showNotification(title: "Ошибка", body: "Передача файла \(filename) прервана")
+            
+            if success, let staging = stagingURL, let destination = destinationURL {
+                do {
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
+                    }
+                    try FileManager.default.moveItem(at: staging, to: destination)
+                    self.logger.info("Successfully committed staging file to: \(destination.path)")
+                } catch {
+                    self.logger.error("Failed to commit staging file: \(error.localizedDescription)")
+                }
+            } else if let staging = stagingURL {
+                try? FileManager.default.removeItem(at: staging)
+                self.logger.info("Cleaned up uncommitted staging file: \(staging.path)")
+            }
+            
+            self.lastUIUpdate.removeValue(forKey: transferId)
+            connection.cancel()
+            
+            DispatchQueue.main.async {
+                if let index = self.activeTransfers.firstIndex(where: { $0.id == transferId }) {
+                    let filename = self.activeTransfers[index].filename
+                    let finalURL = destinationURL ?? self.saveDirectory.appendingPathComponent(filename)
+                    self.activeTransfers.remove(at: index)
+                    
+                    if success {
+                        NotificationCenter.default.post(name: .didUpdateClipboardHistory, object: HistoryItem(text: "Файл: \(filename)", fileURL: finalURL))
+                        self.showNotification(title: "Файл получен", body: filename)
+                    } else {
+                        self.showNotification(title: "Ошибка", body: "Передача файла \(filename) прервана")
+                    }
                 }
             }
         }
-        
-        connection.cancel()
     }
     
-    func cancelTransfer(id: UUID) {
-        DispatchQueue.main.async {
-            if let index = self.activeTransfers.firstIndex(where: { $0.id == id }) {
-                self.activeTransfers[index].isCancelled = true
+    func cancelTransfer(id: UUID, reason: String? = nil) {
+        transferQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.logger.info("Cancelling transfer \(id.uuidString)")
+            self.activeWatchdogs[id]?.cancel()
+            self.activeWatchdogs.removeValue(forKey: id)
+            
+            if let conn = self.activeConnections.removeValue(forKey: id) {
+                conn.cancel()
+            }
+            
+            if let handle = self.activeFileHandles.removeValue(forKey: id) {
+                try? handle.close()
+            }
+            
+            if let stagingURL = self.activeStagingURLs.removeValue(forKey: id) {
+                try? FileManager.default.removeItem(at: stagingURL)
+                self.logger.info("Removed staging file on cancellation: \(stagingURL.path)")
+            }
+            self.activeDestinationURLs.removeValue(forKey: id)
+            self.lastUIUpdate.removeValue(forKey: id)
+            
+            DispatchQueue.main.async {
+                if let index = self.activeTransfers.firstIndex(where: { $0.id == id }) {
+                    let filename = self.activeTransfers[index].filename
+                    self.activeTransfers.remove(at: index)
+                    self.showNotification(title: "Передача отменена", body: reason ?? filename)
+                }
             }
         }
-    }
-    
-    private func isTransferCancelled(id: UUID) -> Bool {
-        if Thread.isMainThread {
-            return activeTransfers.first(where: { $0.id == id })?.isCancelled ?? false
-        }
-        var cancelled = false
-        DispatchQueue.main.sync {
-            if let transfer = activeTransfers.first(where: { $0.id == id }) {
-                cancelled = transfer.isCancelled
-            }
-        }
-        return cancelled
     }
     
     private func showNotification(title: String, body: String) {

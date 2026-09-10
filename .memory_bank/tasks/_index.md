@@ -1,0 +1,33 @@
+# Задачи и Дорожная Карта: AirPaste
+
+## Реестр задач разработки (Сформирован по результатам Swarm 2.0)
+
+### Эпик 0: Живучесть и фоновый режим 24/7 (P0 — Background Persistence)
+- [ ] **TASK-000:** Ликвидация 6-часового таймаута Android 14/15: переход с `dataSync` на `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE`, вызов `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, безопасный `onTimeout` и сохранение Persistable URI.
+
+### Эпик 1: Безопасность и устранение критических уязвимостей (P0 — Security)
+- [ ] **TASK-001:** Внедрить `TYPE_FILE_ENCRYPTED = 0x14` в `NetworkClient.kt` и `NetworkService.swift` (поблочный AES-256-GCM по 64 КБ для файлового стриминга).
+- [ ] **TASK-002:** Миграция хранения мастер-ключа из открытых `UserDefaults` / `SharedPreferences` в macOS Keychain и AndroidKeyStore (`EncryptedSharedPreferences`).
+- [ ] **TASK-003:** Санитизация имен файлов (`.lastPathComponent`) в `FileTransferManager.swift` для предотвращения Path Traversal.
+
+### Эпик 2: Сетевая стабилизация и устранение задержек (P1 — Networking & Performance)
+- [ ] **TASK-004:** Устранить 1-КБ аномалию сокетов: включить `TCP_NODELAY`, установить системные буферы `SO_SNDBUF`/`SO_RCVBUF` в 65 536 байт и задать `socket.soTimeout = 10000`.
+- [ ] **TASK-005:** Устранить потенциальные дедлоки UI на Mac: перенести прием пакетов в `NetworkService.swift` на фоновую очередь `DispatchQueue(qos: .userInitiated)`.
+- [ ] **TASK-006:** Ликвидация паразитного дискового ввода-вывода: удалить `copyUriToCache` в `SentinelService.kt`, переведя отправку на прямой стриминг из `ContentResolver`.
+- [ ] **TASK-007:** Последовательная очередь пакетной отправки: внедрить `Channel` с `concurrency = 1` в `SentinelService.kt` для исключения гонок при шаринге пачки фото.
+
+### Эпик 3: Двунаправленная синхронизация (P2 — Bidirectional Sync: Mac -> Android)
+- [ ] **TASK-008:** Поднять фоновый `ServerSocket(0)` в `SentinelService.kt` на Android для приема текстовых и файловых пакетов от Mac.
+- [ ] **TASK-009:** Реализовать клиент отправки (`NWConnection`) и интерфейс отправки на macOS (Drag-and-Drop / системный Share).
+- [ ] **TASK-010:** Внедрить алгоритм `EchoGuard` (SHA-256 кэш на 8 секунд) для предотвращения зацикливания буфера обмена.
+
+### Эпик 4: Упрощение архитектуры и отказ от WebRTC (P3 — Architecture Cleanup)
+- [ ] **TASK-011:** Полное удаление `LiveKitWebRTC.xcframework` и `WebRTCSignalingClient.kt` (облегчение проекта на 60 МБ, экономия до 70 МБ RAM).
+- [ ] **TASK-012:** Упрощение каскада: Локальный прямой TCP (основной) $\rightarrow$ Firebase Cloud Relay (быстрый резервный канал при разных сетях).
+
+### Эпик 5: Отказоустойчивость загрузок и редизайн настроек (P0/P1 — macOS UI & Transfer Resilience)
+- [x] **TASK-013:** Ликвидация бага зависшей загрузки в `FileTransferManager.swift` (хранение `activeConnections`, мгновенный `cancelTransfer`, 15-секундный Watchdog, Staging `.part` файлы, устранение дедлока `DispatchQueue.main.sync`).
+- [x] **TASK-014:** Редизайн окна настроек `SettingsView.swift` по 10 эвристикам Нильсона и Liquid Glass на базе `NavigationSplitView` с изоляцией через `SettingsViewModel`.
+- [x] **TASK-015:** Обновление `ActiveTransfersView.swift` (индикация байт через `ByteCountFormatter`, плавная анимация, мгновенный отклик при отмене).
+
+
