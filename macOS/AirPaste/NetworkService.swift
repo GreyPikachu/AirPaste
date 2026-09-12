@@ -5,7 +5,7 @@ import OSLog
 
 class NetworkService: ObservableObject {
     private var listener: NWListener?
-    private let logger = Logger(subsystem: "com.gp.AirPaste", category: "NetworkService")
+    private let logger = AppLogger(category: "NetworkService")
     private var pathMonitor: NWPathMonitor?
     private var lastPath: NWPath?
     
@@ -201,11 +201,7 @@ class NetworkService: ObservableObject {
                 // All data received — process it
                 self.logger.info("Payload complete: \(buffer.count) bytes")
                 self.processPacket(type: type, payload: buffer)
-                
-                // Ready for next packet on the same connection, or close
-                if isComplete {
-                    connection.cancel()
-                }
+                connection.cancel()
             } else if isComplete {
                 // Connection closed before full payload
                 self.logger.warning("Connection closed early: got \(buffer.count)/\(expectedSize) bytes")

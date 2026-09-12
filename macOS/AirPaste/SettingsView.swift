@@ -390,9 +390,68 @@ struct NetworkSettingsSection: View {
                 }
             }
             
+            // Diagnostics & Logging Card (TASK-021)
+            SettingsCard(title: "Диагностика и Логирование", icon: "doc.text.magnifyingglass", iconColor: .blue) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle(isOn: $viewModel.isDebugLogging) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Режим подробной отладки (Debug Mode)")
+                                .font(.body)
+                            Text("Записывает детальную диагностику сокетов, заголовков и служебных пакетов.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .toggleStyle(SwitchToggleStyle())
+                    
+                    Divider()
+                    
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Лог-файл приложения")
+                                .font(.subheadline.bold())
+                            Text("Размер на диске: \(viewModel.logFileSizeDescription) (макс. 4 МБ с ротацией)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        Spacer()
+                        
+                        Button {
+                            viewModel.revealLogsInFinder()
+                        } label: {
+                            Label("Показать в Finder", systemImage: "arrow.up.forward.app")
+                        }
+                        .help("Открыть каталог ~/Library/Logs/AirPaste с выделением файла лога")
+                        
+                        Button(role: .destructive) {
+                            viewModel.showClearLogsConfirm = true
+                        } label: {
+                            Label("Очистить", systemImage: "trash")
+                        }
+                        .confirmationDialog(
+                            "Очистить журнал логов AirPaste?",
+                            isPresented: $viewModel.showClearLogsConfirm,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Очистить логи", role: .destructive) {
+                                viewModel.clearLogs()
+                            }
+                            Button("Отмена", role: .cancel) {}
+                        } message: {
+                            Text("Все текущие и архивные записи логов будут удалены.")
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                viewModel.refreshLogStatus()
+            }
+            
             HStack {
                 Button("Обновить сетевой статус") {
                     viewModel.refreshNetworkInfo()
+                    viewModel.refreshLogStatus()
                 }
                 Spacer()
             }

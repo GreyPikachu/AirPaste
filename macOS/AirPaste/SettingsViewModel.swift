@@ -43,9 +43,18 @@ class SettingsViewModel: ObservableObject {
     @Published var pairedDevicesCount: Int = 0
     @Published var historyItemsCount: Int = 0
     
+    // Logging and Diagnostics (TASK-021)
+    @Published var isDebugLogging: Bool {
+        didSet {
+            FileLogger.shared.isDebugEnabled = isDebugLogging
+        }
+    }
+    @Published var logFileSizeDescription: String = "0 КБ"
+    
     // Alert flags
     @Published var showResetConfirm: Bool = false
     @Published var showClearHistoryConfirm: Bool = false
+    @Published var showClearLogsConfirm: Bool = false
     @Published var showFolderErrorAlert: Bool = false
     
     private var cancellables = Set<AnyCancellable>()
@@ -60,9 +69,11 @@ class SettingsViewModel: ObservableObject {
         let defaultDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.appendingPathComponent("AirPaste").path ?? "/tmp"
         self.saveDirectory = UserDefaults.standard.string(forKey: "save_directory") ?? defaultDir
         self.historyLimit = HistoryManager.shared.limit
+        self.isDebugLogging = FileLogger.shared.isDebugEnabled
         
         refreshNetworkInfo()
         validateDirectoryAccess()
+        refreshLogStatus()
         
         // Observe HistoryManager and DeviceManager changes
         HistoryManager.shared.$items
@@ -144,8 +155,26 @@ class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: "allow_history")
         UserDefaults.standard.set(defaultDir, forKey: "save_directory")
         HistoryManager.shared.limit = 50
+        self.isDebugLogging = false
         
         validateDirectoryAccess()
+        refreshLogStatus()
+    }
+    
+    // MARK: - Diagnostics & Logging (TASK-021)
+    
+    func refreshLogStatus() {
+        self.logFileSizeDescription = FileLogger.shared.getLogFileSizeDescription()
+    }
+    
+    func revealLogsInFinder() {
+        FileLogger.shared.revealInFinder()
+    }
+    
+    func clearLogs() {
+        FileLogger.shared.clearLogs { [weak self] in
+            self?.refreshLogStatus()
+        }
     }
     
     func clearHistory() {

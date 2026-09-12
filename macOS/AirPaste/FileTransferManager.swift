@@ -7,7 +7,7 @@ import Combine
 class FileTransferManager: ObservableObject {
     static let shared = FileTransferManager()
     
-    private let logger = Logger(subsystem: "com.gp.AirPaste", category: "FileTransferManager")
+    private let logger = AppLogger(category: "FileTransferManager")
     
     @Published var activeTransfers: [Transfer] = []
     

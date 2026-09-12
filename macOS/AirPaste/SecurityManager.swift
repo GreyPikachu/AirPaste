@@ -4,7 +4,7 @@ import OSLog
 
 class SecurityManager {
     static let shared = SecurityManager()
-    private let logger = Logger(subsystem: "com.gp.AirPaste", category: "SecurityManager")
+    private let logger = AppLogger(category: "SecurityManager")
     
     private var sharedKey: SymmetricKey?
     

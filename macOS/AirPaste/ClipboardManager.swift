@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 class ClipboardManager {
     static let shared = ClipboardManager()
-    private let logger = Logger(subsystem: "com.gp.AirPaste", category: "ClipboardManager")
+    private let logger = AppLogger(category: "ClipboardManager")
     
     // Настройка: сохранять ли данные в сторонних менеджерах истории
     var shouldPersist: Bool {
@@ -55,7 +55,7 @@ class ClipboardManager {
         }
         
         pasteboard.writeObjects([item])
-        logger.info("Text copied to clipboard (Length: \(text.count))")
+        logger.info("Text copied to clipboard (\(LogPrivacySanitizer.sanitize(clipboardText: text)))")
         
         // Уведомление для обновления UI истории
         NotificationCenter.default.post(name: .didUpdateClipboardHistory, object: HistoryItem(text: text, fileURL: nil))

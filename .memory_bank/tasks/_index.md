@@ -38,3 +38,6 @@
 - [x] **TASK-018:** Транскодирование входящих WebP в валидный Baseline JPEG и атомарная запись для мгновенных миниатюр в Finder (`ClipboardManager.swift`).
 - [ ] **TASK-019:** Полный редизайн окна сопряжения и QR-кода на Liquid Glass с тактильным откликом и защитой от утечек GPU (`PairingView.swift`, `AirPasteApp.swift`).
 - [ ] **TASK-020:** Выравнивание ширины карточек в `SettingsView.swift` и завершение локализации вкладок и заголовков настроек.
+
+### Эпик 8: Отказоустойчивое логирование и диагностика (P1 — Resilient Logging & Diagnostics)
+- [x] **TASK-021:** Отказоустойчивый файл-логгер и система диагностики для macOS (`FileLogger.swift`, `AppLogger.swift`, `SettingsView.swift`).

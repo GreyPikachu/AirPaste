@@ -38,8 +38,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var historyStartIndex: Int = 0
     // SwiftUI-хостинг для активных передач
     private var transfersHostingView: NSHostingView<ActiveTransfersView>?
+    private let logger = AppLogger(category: "AppDelegate")
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        logger.info("AirPaste macOS started (Debug logging: \(FileLogger.shared.isDebugEnabled))")
         setupStatusItem()
         networkService.start()
         
