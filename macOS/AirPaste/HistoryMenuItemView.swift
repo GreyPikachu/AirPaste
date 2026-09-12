@@ -32,7 +32,7 @@ final class HistoryMenuItemView: NSView {
 
     // MARK: - Setup
 
-    private var isFile: Bool { item.fileURL != nil }
+    private var isFile: Bool { item.isFileOrImage }
     
     private var isOldUncachedImage: Bool {
         return (item.text.hasPrefix("history_photo".localized) || 
@@ -44,7 +44,7 @@ final class HistoryMenuItemView: NSView {
 
     private func setupViews() {
         // Иконка
-        let sfName = isFile ? "doc.fill" : "doc.on.clipboard"
+        let sfName = item.typeIsImage ? "photo.fill" : (isFile ? "doc.fill" : "doc.on.clipboard")
         let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
         iconView.image = NSImage(systemSymbolName: sfName, accessibilityDescription: nil)?
             .withSymbolConfiguration(config)
@@ -162,9 +162,14 @@ final class HistoryMenuItemView: NSView {
     // MARK: - Actions
 
     @objc private func openInFinder() {
-        guard let url = item.fileURL else { return }
+        guard let url = item.resolvedFileURL, FileManager.default.fileExists(atPath: url.path) else {
+            NSSound.beep()
+            return
+        }
         enclosingMenuItem?.menu?.cancelTracking()
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        DispatchQueue.main.async {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 
     @objc private func saveAsFile() {

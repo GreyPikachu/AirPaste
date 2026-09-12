@@ -27,9 +27,12 @@
 1. **TASK-013 (macOS UI/UX и Отказоустойчивость передачи):**
    * **Статус:** ЗАВЕРШЕНО И ЗАКОММИЧЕНО (коммит `b559d46` в ветке `feature/transfer-resilience-and-settings-redesign`). Сборка `xcodebuild` проверена QA Tester (**BUILD SUCCEEDED**). Установлены `AirPaste Stable.app` и `AirPaste Beta.app`.
 2. **TASK-016 (Swarm 2.0 Сессия 04: Редизайн Menu Bar и окна «Вся история» по 10 эвристикам Нильсона):**
-   * **Статус:** ЗАВЕРШЕНО. Реализованы `MenuEmptyStateView`, нативный `NavigationSplitView` в `HistoryWindowView.swift`, локализация строк, выровненные SF Symbols и восстановлена кнопка «Подключить устройство (QR-код)...» (⌘P).
-   * **Развертывание:** Сборка `AirPaste Beta.app` скомпилирована, установлена в `/Applications/AirPaste Beta.app` и подписана.
-   * **Следующий шаг:** Переключение на роль **Интегратор (Integrator)** для коммита изменений в ветку `feature/transfer-resilience-and-settings-redesign` после подтверждения пользователя.
+   * **Статус:** ЗАВЕРШЕНО И ЗАКОММИЧЕНО (коммит `008bca5` в ветке `feature/transfer-resilience-and-settings-redesign`). Установлена и подписана `AirPaste Beta.app`.
+3. **Эпик 7 (Swarm 2.0 Сессия 05: Finder Reveal, Превью фото, Окно QR и Полировка Настроек):**
+   * **Правило:** Задачи выполняются строго по одной с обязательной QA-проверкой и отдельным коммитом после каждой.
+   * **TASK-017: Reveal in Finder при клике по фото/файлу в строке состояния** — ВЫПОЛНЕНО И ЗАКОММИЧЕНО.
+   * **Следующая изолированная задача:** **TASK-018: Транскодирование входящих WebP в валидный Baseline JPEG и атомарная запись для мгновенных миниатюр в Finder** (`ClipboardManager.swift`).
+   * **Следующий шаг:** Переход в роль **Планировщик (Planner)** для предварительного аудита TASK-018.
 
 
 

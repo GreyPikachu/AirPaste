@@ -33,5 +33,8 @@
 ### Эпик 6: Редизайн Menu Bar и окна «Вся история» (P1 — Native macOS UI/UX & Nielsen Heuristics)
 - [x] **TASK-016:** Редизайн интерфейса строки состояния Menu Bar (симметричные SF Symbols, эстетичный Empty State, сквозная локализация, восстановление кнопки подключения устройств) и полная переработка окна «Вся история» (`HistoryWindowView.swift`) на нативном `NavigationSplitView` с фильтрами, системным поиском и устранением паразитного блюра.
 
-
-
+### Эпик 7: Finder Reveal, Превью изображений, Окно QR и Полировка Настроек (P1 — UI/UX & Media Pipeline)
+- [x] **TASK-017:** Reveal in Finder при клике по фото/файлу в Menu Bar без загрязнения буфера обмена (`AirPasteApp.swift`, `HistoryMenuItemView.swift`).
+- [ ] **TASK-018:** Транскодирование входящих WebP в валидный Baseline JPEG и атомарная запись для мгновенных миниатюр в Finder (`ClipboardManager.swift`).
+- [ ] **TASK-019:** Полный редизайн окна сопряжения и QR-кода на Liquid Glass с тактильным откликом и защитой от утечек GPU (`PairingView.swift`, `AirPasteApp.swift`).
+- [ ] **TASK-020:** Выравнивание ширины карточек в `SettingsView.swift` и завершение локализации вкладок и заголовков настроек.

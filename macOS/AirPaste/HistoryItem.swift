@@ -24,6 +24,21 @@ struct HistoryItem: Codable, Equatable, Hashable, Identifiable {
     
     var typeIsImage: Bool { return isImage ?? false }
 
+    var resolvedFileURL: URL? {
+        if let url = fileURL { return url }
+        if let raw = fileURLString {
+            return raw.hasPrefix("file://") ? URL(string: raw) : URL(fileURLWithPath: raw)
+        }
+        if let path = cachedImagePath {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    var isFileOrImage: Bool {
+        return typeIsImage || fileURLString != nil || cachedImagePath != nil
+    }
+
     static func == (lhs: HistoryItem, rhs: HistoryItem) -> Bool {
         lhs.id == rhs.id
     }

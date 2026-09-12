@@ -313,17 +313,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for histItem in recentItems {
                 let menuItem = NSMenuItem()
                 menuItem.target = self
-                let itemView = HistoryMenuItemView(item: histItem) {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    
-                    if histItem.typeIsImage, let path = histItem.cachedImagePath ?? histItem.fileURL?.path, let img = NSImage(contentsOfFile: path) {
-                        ClipboardManager.shared.copyImageWithoutHistory(img)
-                    } else if let url = histItem.fileURL {
-                        pb.writeObjects([url as NSPasteboardWriting])
-                    } else {
-                        ClipboardManager.shared.copyTextWithoutHistory(histItem.text)
+                let itemView = HistoryMenuItemView(item: histItem) { [weak self] in
+                    if histItem.isFileOrImage, let url = histItem.resolvedFileURL {
+                        guard FileManager.default.fileExists(atPath: url.path) else {
+                            NSSound.beep()
+                            return
+                        }
+                        self?.statusMenu.cancelTracking()
+                        DispatchQueue.main.async {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        }
+                        return
                     }
+                    ClipboardManager.shared.copyTextWithoutHistory(histItem.text)
                 }
                 menuItem.view = itemView
                 insert(menuItem)
