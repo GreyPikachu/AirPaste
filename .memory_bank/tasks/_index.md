@@ -41,7 +41,7 @@
 ### Эпик 8: Отказоустойчивое логирование и диагностика (P1 — Resilient Logging & Diagnostics)
 - [x] **TASK-021:** Отказоустойчивый файл-логгер и система диагностики для macOS (`FileLogger.swift`, `AppLogger.swift`, `SettingsView.swift`).
 - [x] **TASK-022:** Устранение состояния гонки при захвате скриншотов на Android (`MediaSentinel.kt`, `IS_PENDING`, debounce, deduplication).
-- [ ] **TASK-026:** Отказоустойчивый логгер Android (`AppLogger.kt`, кольцевой буфер 500 записей, файл-логгер 2 МБ, тумблер Debug Mode, просмотрщик логов в `MainActivity.kt`) и нативный триггер буфера обмена без `LogcatWatcher`.
+- [x] **TASK-026:** Отказоустойчивый логгер Android (`AppLogger.kt`, кольцевой буфер 500 записей, файл-логгер 2 МБ, тумблер Debug Mode, просмотрщик логов в `MainActivity.kt`) и нативный триггер буфера обмена без `LogcatWatcher`.
 
 ### Эпик 9: Полная переработка интерфейса Android и исследование UI/UX MCP (P2 — Future Modern Android UI & Chat Feed)
 - [ ] **TASK-023:** Исследование UI/UX MCP инструментов, редизайн интерфейса Android (Jetpack Compose, анимации, чаты устройств, настройки и встроенные логи).

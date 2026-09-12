@@ -3,7 +3,7 @@
 ## 1. Метаданные задачи
 - **ID задачи:** `TASK-026`
 - **Заголовок:** Внедрение отказоустойчивого структурированного логгера (AppLogger) с кольцевым буфером, ротацией файлов и нативным перехватом буфера обмена для Android
-- **Статус:** `READY_FOR_DEV` (Ожидает подтверждения пользователя)
+- **Статус:** `COMPLETED` (Проверено на физическом устройстве Xiaomi Redmi Note 10S)
 - **Приоритет:** `P0` (Блокирует передачу текста на Android 13/14)
 - **Зависимости:** `TASK-000`, `TASK-021` (Аналогичный логгер на macOS)
 - **Затрагиваемые компоненты:**
@@ -61,8 +61,8 @@
 ---
 
 ## 4. План пошаговой реализации (DoD)
-- [ ] **Шаг 1:** Реализовать [`AppLogger.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/AppLogger.kt) с кольцевым буфером, ротацией файлов и санитизацией.
-- [ ] **Шаг 2:** Переработать [`ClipboardSentinel.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ClipboardSentinel.kt) на прямой запуск `launchReader()` по событию `onPrimaryClipChanged()`.
-- [ ] **Шаг 3:** Удалить [`LogcatWatcher.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/LogcatWatcher.kt) и очистить вызовы в [`SentinelService.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt).
-- [ ] **Шаг 4:** Добавить карточку диагностики и просмотрщик логов в [`MainActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/MainActivity.kt).
-- [ ] **Шаг 5:** Собрать APK `./gradlew assembleDebug` и провести QA-тестирование на физическом устройстве Xiaomi Redmi Note 10S.
+- [x] **Шаг 1:** Реализовать [`AppLogger.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/AppLogger.kt) с кольцевым буфером, ротацией файлов и санитизацией.
+- [x] **Шаг 2:** Переработать [`ClipboardSentinel.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ClipboardSentinel.kt) на прямой запуск `launchReader()` по событию `onPrimaryClipChanged()`.
+- [x] **Шаг 3:** Удалить [`LogcatWatcher.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/LogcatWatcher.kt) и очистить вызовы в [`SentinelService.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt).
+- [x] **Шаг 4:** Добавить карточку диагностики и просмотрщик логов в [`MainActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/MainActivity.kt).
+- [x] **Шаг 5:** Собрать APK `./gradlew assembleDebug` и провести QA-тестирование на физическом устройстве Xiaomi Redmi Note 10S.

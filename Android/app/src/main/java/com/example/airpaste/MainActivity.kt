@@ -17,6 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -34,6 +39,9 @@ import com.example.airpaste.ui.theme.AirPasteTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
+        // Initialize Resilient AppLogger
+        AppLogger.init(this)
         
         // Request battery optimization exemption if needed
         requestBatteryOptimizationExemption()
@@ -312,6 +320,11 @@ fun SetupWizard() {
 
         // Pairing Card
         PairingCard(isPaired = isPaired, macName = macName, context = context)
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Diagnostics Card
+        DiagnosticsCard(context = context)
 
         Spacer(modifier = Modifier.height(24.dp))
 
@@ -856,3 +869,332 @@ fun openAppSettings(context: Context) {
         // ignore
     }
 }
+
+@Composable
+fun DiagnosticsCard(context: Context) {
+    var isDebug by remember { mutableStateOf(AppLogger.isDebugEnabled) }
+    var logSize by remember { mutableStateOf(AppLogger.getLogFileSize()) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+
+    // Periodically update file size
+    LaunchedEffect(Unit) {
+        while (true) {
+            logSize = AppLogger.getLogFileSize()
+            kotlinx.coroutines.delay(2000)
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("🛠️", fontSize = 20.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Диагностика и логи",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = "${logSize / 1024} KB / 2 MB",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Toggle Debug Mode
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Режим расширенной отладки",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (isDebug) "Включен уровень DEBUG (сокеты, mDNS)" else "Уровень INFO (только события)",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    )
+                }
+                Switch(
+                    checked = isDebug,
+                    onCheckedChange = {
+                        isDebug = it
+                        AppLogger.setDebugEnabled(it)
+                    }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Action Buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { showLogsDialog = true },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Text("Логи", fontSize = 12.sp)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("airpaste_test", "Тест AirPaste [$timeStr]"))
+                            android.widget.Toast.makeText(context, "Скопировано! Проверьте Mac", android.widget.Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                            AppLogger.e("MainActivity", "Test clip copy failed", e)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Text("Тест", fontSize = 12.sp)
+                }
+
+                OutlinedButton(
+                    onClick = { AppLogger.shareLogs(context) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Text("Экспорт", fontSize = 12.sp)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        AppLogger.clear()
+                        logSize = 0L
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Text("Сброс", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+    if (showLogsDialog) {
+        LogsViewerDialog(onDismiss = { showLogsDialog = false }, context = context)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LogsViewerDialog(onDismiss: () -> Unit, context: Context) {
+    var selectedLevel by remember { mutableStateOf<LogLevel?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var logs by remember { mutableStateOf(AppLogger.getSnapshot()) }
+
+    // Auto-refresh snapshot every 1.5s
+    LaunchedEffect(Unit) {
+        while (true) {
+            logs = AppLogger.getSnapshot()
+            kotlinx.coroutines.delay(1500)
+        }
+    }
+
+    val filteredLogs = remember(logs, selectedLevel, searchQuery) {
+        logs.filter { entry ->
+            val levelMatches = selectedLevel == null || entry.level == selectedLevel
+            val searchMatches = searchQuery.isEmpty() ||
+                entry.message.contains(searchQuery, ignoreCase = true) ||
+                entry.tag.contains(searchQuery, ignoreCase = true) ||
+                (entry.errorSnippet?.contains(searchQuery, ignoreCase = true) == true)
+            levelMatches && searchMatches
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Системные логи AirPaste",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Записей: ${filteredLogs.size} из ${logs.size}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("Закрыть", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Search Bar
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Поиск по логам...", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp)
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Filter Chips
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val levels = listOf(
+                        null to "ALL",
+                        LogLevel.ERROR to "ERR",
+                        LogLevel.WARN to "WARN",
+                        LogLevel.INFO to "INFO",
+                        LogLevel.DEBUG to "DEBUG"
+                    )
+                    for ((lvl, label) in levels) {
+                        val isSelected = selectedLevel == lvl
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { selectedLevel = lvl },
+                            label = { Text(label, fontSize = 11.sp) },
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Log entries list
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    color = Color(0xFF1E1E1E),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    if (filteredLogs.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Логи отсутствуют или отфильтрованы",
+                                color = Color.Gray,
+                                fontSize = 12.sp
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(8.dp),
+                            reverseLayout = true
+                        ) {
+                            items(filteredLogs.reversed(), key = { it.id }) { entry ->
+                                val color = when (entry.level) {
+                                    LogLevel.ERROR -> Color(0xFFEF5350)
+                                    LogLevel.WARN -> Color(0xFFFFB74D)
+                                    LogLevel.INFO -> Color(0xFF81C784)
+                                    LogLevel.DEBUG -> Color(0xFF64B5F6)
+                                    LogLevel.VERBOSE -> Color(0xFF9E9E9E)
+                                    LogLevel.OFF -> Color.White
+                                }
+                                Text(
+                                    text = entry.formatLine().trimEnd(),
+                                    color = color,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    lineHeight = 13.sp,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Bottom actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { AppLogger.shareLogs(context) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Поделиться", fontSize = 13.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            AppLogger.clear()
+                            logs = emptyList()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Очистить", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+

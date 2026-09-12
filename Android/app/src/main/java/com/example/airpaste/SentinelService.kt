@@ -31,7 +31,6 @@ class SentinelService : Service() {
     }
 
     private var mediaSentinel: MediaSentinel? = null
-    private var logcatWatcher: LogcatWatcher? = null
     private var nsdHelper: NsdHelper? = null
     private val networkClient = NetworkClient()
     private val imageCompressor = ImageCompressor()
@@ -96,8 +95,6 @@ class SentinelService : Service() {
         acquireMulticastLock()
         setupMediaMonitoring()
         registerClipboardReceiver()
-        setupLogcatWatcher()
-        setupClipboardBait()
         loadDirectConnectionInfo()
         setupNsd()
         setupNetworkChangeMonitor()
@@ -222,27 +219,31 @@ class SentinelService : Service() {
 
     private fun sendText(text: String) {
         val (host, port) = getTargetHostAndPort()
-        Log.i(TAG, "sendText() called. host=$host port=$port textLen=${text.length}")
+        AppLogger.i(TAG, "sendText() called. host=$host port=$port text=${LogSanitizer.sanitize(TAG, text)}")
         val dataBytes = text.toByteArray()
         if (host != null && port != null) {
-            Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
+            AppLogger.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
             networkClient.sendData(host, port, NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (!success && cloudRelay.isAvailable) {
-                    Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
+                if (success) {
+                    AppLogger.i(TAG, "Text successfully delivered to $host:$port")
+                } else if (cloudRelay.isAvailable) {
+                    AppLogger.w(TAG, "Local send failed, falling back to Cloud Relay...")
                     cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { relaySuccess ->
-                        if (relaySuccess) Log.i(TAG, "Text sent via Cloud Relay")
-                        else Log.e(TAG, "Cloud Relay failed to send text")
+                        if (relaySuccess) AppLogger.i(TAG, "Text sent via Cloud Relay")
+                        else AppLogger.e(TAG, "Cloud Relay failed to send text")
                     }
+                } else {
+                    AppLogger.e(TAG, "Failed to send text to $host:$port and Cloud Relay is unavailable")
                 }
             }
         } else if (cloudRelay.isAvailable) {
-            Log.i(TAG, "No local receiver, using Cloud Relay for text")
+            AppLogger.i(TAG, "No local receiver, using Cloud Relay for text")
             cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (success) Log.i(TAG, "Text sent via Cloud Relay")
-                else Log.e(TAG, "Cloud Relay failed to send text")
+                if (success) AppLogger.i(TAG, "Text sent via Cloud Relay")
+                else AppLogger.e(TAG, "Cloud Relay failed to send text")
             }
         } else {
-            Log.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
+            AppLogger.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
         }
     }
 
@@ -494,17 +495,6 @@ class SentinelService : Service() {
         mediaSentinel?.start()
     }
 
-    private fun setupLogcatWatcher() {
-        logcatWatcher = LogcatWatcher(this)
-        logcatWatcher?.start()
-    }
-
-    private fun setupClipboardBait() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        cm.addPrimaryClipChangedListener {
-            Log.d(TAG, "Bait listener triggered")
-        }
-    }
 
     private fun registerClipboardReceiver() {
         val filter = IntentFilter().apply {
@@ -681,7 +671,6 @@ class SentinelService : Service() {
     override fun onDestroy() {
         Log.d(TAG, "Service stopping...")
         mediaSentinel?.stop()
-        logcatWatcher?.stop()
         nsdHelper?.stopDiscovery()
         handler.removeCallbacksAndMessages(null)
         
