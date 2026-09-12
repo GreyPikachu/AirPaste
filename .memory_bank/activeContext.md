@@ -44,3 +44,5 @@
    * **Зафиксированные инициативы для будущих этапов:**
      * **Локализация:** Отдельное глубокое исследование для бесшовной сквозной локализации macOS/Android без поломок интерфейса.
      * **Эпик 9 (TASK-023):** Полная переработка интерфейса Android: исследование UI/UX MCP, современный дизайн (Jetpack Compose), анимации, чаты устройств, меню настроек и встроенный просмотрщик логов ([`023-android-modern-ui-redesign-and-mcp-research.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/023-android-modern-ui-redesign-and-mcp-research.md)).
+     * **Эпик 3 (TASK-024):** Двунаправленная передача Mac -> Android с умным плавающим Hover Drop Window в Menu Bar, очередью отправки Outbox, устойчивостью к закрытию крышки/разрывам и сервером приема на Android ([`024-bidirectional-transfer-and-menubar-drop-target.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/024-bidirectional-transfer-and-menubar-drop-target.md)).
+

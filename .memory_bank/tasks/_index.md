@@ -16,9 +16,8 @@
 - [ ] **TASK-006:** Ликвидация паразитного дискового ввода-вывода: удалить `copyUriToCache` в `SentinelService.kt`, переведя отправку на прямой стриминг из `ContentResolver`.
 - [ ] **TASK-007:** Последовательная очередь пакетной отправки: внедрить `Channel` с `concurrency = 1` в `SentinelService.kt` для исключения гонок при шаринге пачки фото.
 
-### Эпик 3: Двунаправленная синхронизация (P2 — Bidirectional Sync: Mac -> Android)
-- [ ] **TASK-008:** Поднять фоновый `ServerSocket(0)` в `SentinelService.kt` на Android для приема текстовых и файловых пакетов от Mac.
-- [ ] **TASK-009:** Реализовать клиент отправки (`NWConnection`) и интерфейс отправки на macOS (Drag-and-Drop / системный Share).
+### Эпик 3: Двунаправленная передача Mac -> Android и Drop-Target в Menu Bar (P1 — Bidirectional Sync & Drag-and-Drop)
+- [ ] **TASK-024:** Двунаправленная передача Mac -> Android, плавающее Hover Drop Window в Menu Bar, клиент отправки NWConnection с обработкой Doze Mode/Sleep/обрывов и сервер приема на Android (`Downloads/AirPaste`).
 - [ ] **TASK-010:** Внедрить алгоритм `EchoGuard` (SHA-256 кэш на 8 секунд) для предотвращения зацикливания буфера обмена.
 
 ### Эпик 4: Упрощение архитектуры и отказ от WebRTC (P3 — Architecture Cleanup)
