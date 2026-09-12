@@ -3,7 +3,7 @@
 ## Реестр задач разработки (Сформирован по результатам Swarm 2.0)
 
 ### Эпик 0: Живучесть и фоновый режим 24/7 (P0 — Background Persistence)
-- [ ] **TASK-000:** Ликвидация 6-часового таймаута Android 14/15: переход с `dataSync` на `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE`, вызов `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, безопасный `onTimeout` и сохранение Persistable URI.
+- [x] **TASK-000:** Ликвидация 6-часового таймаута Android 14/15: переход с `dataSync` на `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE`, вызов `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, безопасный `onTimeout`, авто-переподключение логов и устранение сброса разрешений буфера обмена на Xiaomi MIUI/HyperOS.
 
 ### Эпик 1: Безопасность и устранение критических уязвимостей (P0 — Security)
 - [ ] **TASK-001:** Внедрить `TYPE_FILE_ENCRYPTED = 0x14` в `NetworkClient.kt` и `NetworkService.swift` (поблочный AES-256-GCM по 64 КБ для файлового стриминга).

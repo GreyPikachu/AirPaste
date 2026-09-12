@@ -25,31 +25,44 @@ class LogcatWatcher(
         isRunning = true
 
         thread(start = true, name = "LogcatWatcherThread") {
-            Log.d(TAG, "Starting logcat watcher with debounce...")
-            try {
-                val command = arrayOf("logcat", "-T", "1", "-b", "system", "-v", "raw")
-                process = Runtime.getRuntime().exec(command)
-                
-                val reader = BufferedReader(InputStreamReader(process?.inputStream))
-                
-                while (isRunning) {
-                    val line = reader.readLine() ?: break
-                    if (line.contains(TARGET_LOG)) {
-                        val currentTime = System.currentTimeMillis()
-                        if (currentTime - lastTriggerTime > DEBOUNCE_MS) {
-                            lastTriggerTime = currentTime
-                            Log.i(TAG, "Caught system denial! Sending trigger broadcast.")
-                            sendTriggerBroadcast()
-                        } else {
-                            Log.d(TAG, "Ignoring duplicate log trigger (debounce)")
+            Log.d(TAG, "Starting logcat watcher with debounce and auto-reconnect...")
+            while (isRunning) {
+                try {
+                    val command = arrayOf("logcat", "-T", "1", "-b", "system", "-v", "raw")
+                    process = Runtime.getRuntime().exec(command)
+                    
+                    val reader = BufferedReader(InputStreamReader(process?.inputStream))
+                    
+                    while (isRunning) {
+                        val line = reader.readLine() ?: break
+                        if (line.contains(TARGET_LOG)) {
+                            val currentTime = System.currentTimeMillis()
+                            if (currentTime - lastTriggerTime > DEBOUNCE_MS) {
+                                lastTriggerTime = currentTime
+                                Log.i(TAG, "Caught system denial! Sending trigger broadcast.")
+                                sendTriggerBroadcast()
+                            } else {
+                                Log.d(TAG, "Ignoring duplicate log trigger (debounce)")
+                            }
                         }
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Logcat watcher stream error", e)
+                } finally {
+                    process?.destroy()
+                    process = null
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Logcat watcher error", e)
-            } finally {
-                stop()
+
+                if (isRunning) {
+                    Log.w(TAG, "Logcat process stream terminated unexpectedly. Reconnecting in 2000ms...")
+                    try {
+                        Thread.sleep(2000)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                }
             }
+            Log.d(TAG, "Logcat watcher thread exited gracefully.")
         }
     }
 

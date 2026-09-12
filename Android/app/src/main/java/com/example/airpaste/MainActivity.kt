@@ -35,6 +35,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
+        // Request battery optimization exemption if needed
+        requestBatteryOptimizationExemption()
+
         // Start the Sentinel Service immediately
         ensureServiceRunning()
 
@@ -46,6 +49,22 @@ class MainActivity : ComponentActivity() {
                 ) {
                     SetupWizard()
                 }
+            }
+        }
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                if (!powerManager.isIgnoringBatteryOptimizations(packageName)) {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = android.net.Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("MainActivity", "Failed to request battery optimization exemption", e)
             }
         }
     }
@@ -223,13 +242,14 @@ fun SetupWizard() {
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = "Выполните команду через ADB (на компьютере):",
+                                text = "Выполните команды через ADB (на компьютере):",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "adb shell pm grant com.example.airpaste android.permission.READ_LOGS",
+                                text = "adb shell pm grant com.example.airpaste android.permission.READ_LOGS\n" +
+                                       "adb shell cmd appops set com.example.airpaste AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -279,6 +299,16 @@ fun SetupWizard() {
         )
 
         Spacer(modifier = Modifier.height(8.dp))
+
+        val isXiaomi = Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) ||
+                       Build.BRAND.equals("Xiaomi", ignoreCase = true) ||
+                       Build.BRAND.equals("Redmi", ignoreCase = true) ||
+                       Build.BRAND.equals("POCO", ignoreCase = true)
+
+        if (isXiaomi) {
+            XiaomiSetupCard(context = context)
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         // Pairing Card
         PairingCard(isPaired = isPaired, macName = macName, context = context)
@@ -659,4 +689,170 @@ fun setDeviceName(context: Context, name: String) {
 fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
     return powerManager.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+@Composable
+fun XiaomiSetupCard(context: Context) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "⚡", fontSize = 20.sp)
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Особые настройки Xiaomi (MIUI / HyperOS)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Чтобы чтение буфера и фоновый сервис не сбрасывались после блокировки экрана:",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "1. Автозапуск в фоне",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    OutlinedButton(
+                        onClick = { openXiaomiAutostart(context) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Открыть", fontSize = 12.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "2. Всплывающие окна и Буфер",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    OutlinedButton(
+                        onClick = { openXiaomiOtherPermissions(context) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Открыть", fontSize = 12.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "3. Контроль активности (Без ограничений)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    OutlinedButton(
+                        onClick = { openXiaomiBatterySaver(context) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Открыть", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "Или зафиксируйте всё одной ADB-командой:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "adb shell cmd appops set com.example.airpaste 10020 allow && adb shell cmd appops set com.example.airpaste 10008 allow && adb shell cmd appops set com.example.airpaste 10017 allow && adb shell cmd appops set com.example.airpaste AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun openXiaomiAutostart(context: Context) {
+    try {
+        val intent = Intent().apply {
+            component = android.content.ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity"
+            )
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        openAppSettings(context)
+    }
+}
+
+fun openXiaomiOtherPermissions(context: Context) {
+    try {
+        val intent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+            setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+            putExtra("extra_pkgname", context.packageName)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        openAppSettings(context)
+    }
+}
+
+fun openXiaomiBatterySaver(context: Context) {
+    try {
+        val intent = Intent().apply {
+            component = android.content.ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+            )
+            putExtra("package_name", context.packageName)
+            putExtra("package_label", "AirPaste")
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        openAppSettings(context)
+    }
+}
+
+fun openAppSettings(context: Context) {
+    try {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = android.net.Uri.parse("package:${context.packageName}")
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        // ignore
+    }
 }

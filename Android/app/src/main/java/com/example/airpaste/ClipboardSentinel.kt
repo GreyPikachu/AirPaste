@@ -29,11 +29,16 @@ class ClipboardSentinel : AccessibilityService() {
         }
     }
 
+    private var lastWatchdogCheck = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.d(TAG, "Accessibility Service Connected")
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         
+        // Ensure SentinelService is alive when accessibility service connects
+        ensureSentinelServiceAlive()
+
         // We still need the listener to trigger the "Denying clipboard access" log
         clipboardManager?.addPrimaryClipChangedListener {
             Log.d(TAG, "Bait listener triggered in Accessibility Service")
@@ -48,14 +53,36 @@ class ClipboardSentinel : AccessibilityService() {
     }
 
     private fun launchReader() {
-        val intent = Intent(this, ClipboardReaderActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        try {
+            val intent = Intent(this, ClipboardReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch ClipboardReaderActivity (check background popup permission on Xiaomi)", e)
         }
-        startActivity(intent)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val now = System.currentTimeMillis()
+        if (now - lastWatchdogCheck > 15_000L) {
+            lastWatchdogCheck = now
+            ensureSentinelServiceAlive()
+        }
+    }
+
+    private fun ensureSentinelServiceAlive() {
+        try {
+            val intent = Intent(this, SentinelService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Watchdog: failed to ensure SentinelService alive", e)
+        }
     }
 
     override fun onInterrupt() {

@@ -63,4 +63,26 @@
   - QA Tester выполнил чистую сборку `xcodebuild -project macOS/AirPaste.xcodeproj -scheme AirPaste -configuration Debug clean build CODE_SIGNING_ALLOWED=NO`.
   - Результат: **BUILD SUCCEEDED**, код выхода 0. Все модули скомпилированы и согласованы.
 
+---
+
+## 5. Реализация TASK-000 (Ветка `feature/transfer-resilience-and-settings-redesign`)
+* **Дата реализации:** 2026-09-13
+* **Компоненты:**
+  1. **Ликвидация 6-часового таймаута FGS (Android 14/15):**
+     - В [`AndroidManifest.xml`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/AndroidManifest.xml) заменено разрешение `FOREGROUND_SERVICE_DATA_SYNC` на `FOREGROUND_SERVICE_CONNECTED_DEVICE`.
+     - Служба [`SentinelService`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt) переведена на `android:foregroundServiceType="connectedDevice"`.
+     - В [`SentinelService.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt) вызовы `startForeground` обновлены на `ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE`.
+     - Устранен краш в `onTimeout()`: удален запрещенный перезапуск FGS, реализован корректный graceful stop (`stopForeground(STOP_FOREGROUND_REMOVE)` + `stopSelf()`).
+  2. **Защита от сброса и блокировки буфера обмена (Xiaomi MIUI/HyperOS + AOSP):**
+     - В [`MainActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/MainActivity.kt) добавлен автоматический запрос исключения из оптимизации батареи (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) в `onCreate()`.
+     - Внедрен компонент `XiaomiSetupCard` с диплинками в систему безопасности MIUI/HyperOS (Автозапуск, Всплывающие окна в фоне / Буфер обмена, Контроль активности: Без ограничений).
+     - Добавлена команда ADB для фиксации постоянных прав: `appops set com.example.airpaste AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore`, `10020 allow`, `10008 allow`, `10017 allow`.
+  3. **Отказоустойчивость потока логов и надзор службы специальных возможностей:**
+     - В [`LogcatWatcher.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/LogcatWatcher.kt) реализован цикл авто-переподключения с задержкой 2 с при обрыве потока чтения `logcat`.
+     - В [`ClipboardSentinel.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ClipboardSentinel.kt) добавлен супервизор `ensureSentinelServiceAlive()` с проверкой при событиях доступности и подключении службы.
+     - В [`SentinelService.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt) добавлен безопасный вызов `takePersistableUriPermission` с перехватом `SecurityException`.
+* **Статус компиляции:**
+  - `./gradlew assembleDebug`: **BUILD SUCCESSFUL in 13s**, код выхода 0.
+
+
 

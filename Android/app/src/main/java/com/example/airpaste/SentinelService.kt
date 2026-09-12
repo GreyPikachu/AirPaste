@@ -247,6 +247,13 @@ class SentinelService : Service() {
     }
 
     private fun sendFileOrMedia(uri: android.net.Uri, onComplete: ((Boolean) -> Unit)? = null) {
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (e: SecurityException) {
+            Log.d(TAG, "Persistable permission not grantable for $uri: ${e.message}")
+        } catch (e: Exception) {
+            Log.d(TAG, "Exception taking persistable permission for $uri: ${e.message}")
+        }
         val mimeType = getMimeType(uri)
         Log.i(TAG, "sendFileOrMedia: uri=$uri, mimeType=$mimeType")
         if (mimeType?.startsWith("image/") == true) {
@@ -595,7 +602,7 @@ class SentinelService : Service() {
             startForeground(
                 NOTIFICATION_ID, 
                 notification, 
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -657,22 +664,12 @@ class SentinelService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
-        Log.w(TAG, "Foreground service timeout reached for type: $fgsType. Restarting as foreground...")
+        Log.w(TAG, "Foreground service timeout reached for type: $fgsType. Performing graceful stop.")
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            val notification = createNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-            Log.i(TAG, "Foreground service restarted after timeout")
+            stopSelf(startId)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to restart foreground service after timeout, stopping", e)
+            Log.e(TAG, "Failed to stop foreground service gracefully on timeout", e)
             stopSelf()
         }
     }
