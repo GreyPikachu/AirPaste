@@ -107,6 +107,7 @@ struct GeneralSettingsSection: View {
                     TextField("Имя компьютера", text: $viewModel.deviceName)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                         .controlSize(.large)
+                        .frame(maxWidth: .infinity)
                     
                     Text("Это имя будет отображаться на других устройствах при передаче файлов и буфера.")
                         .font(.caption)
@@ -165,8 +166,10 @@ struct GeneralSettingsSection: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .toggleStyle(SwitchToggleStyle())
+                .frame(maxWidth: .infinity)
             }
             
             // Reset to defaults (Heuristic #3)
@@ -188,8 +191,10 @@ struct GeneralSettingsSection: View {
                     Text("Имя устройства, лимиты истории и папка сохранения вернутся к значениям по умолчанию.")
                 }
             }
+            .frame(maxWidth: .infinity)
             .padding(.top, 6)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -234,8 +239,21 @@ struct DevicesSettingsSection: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 48)
-                .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
-                .cornerRadius(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.25), Color.white.opacity(0.04)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
+                )
             } else {
                 VStack(spacing: 8) {
                     ForEach($deviceManager.devices) { $device in
@@ -272,15 +290,26 @@ struct DevicesSettingsSection: View {
                             .buttonStyle(PlainButtonStyle())
                             .help("Удалить сопряжение")
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
-                        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
-                        .cornerRadius(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                        )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.25), Color.white.opacity(0.04)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1
+                                )
                         )
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .confirmationDialog(
                     "Удалить устройство из сопряженных?",
                     isPresented: $showDeleteConfirm,
@@ -297,6 +326,7 @@ struct DevicesSettingsSection: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -362,6 +392,7 @@ struct HistorySettingsSection: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -456,6 +487,7 @@ struct NetworkSettingsSection: View {
                 Spacer()
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -540,6 +572,7 @@ struct AboutSettingsSection: View {
                 .font(.caption)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -569,13 +602,24 @@ struct SettingsCard<Content: View>: View {
             }
             
             content
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
-        .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
-        .cornerRadius(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.25), Color.white.opacity(0.04)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
         )
     }
 }
