@@ -3,10 +3,34 @@
 "menu_status_connected" = "Подключено (%@)";
 "menu_recent_syncs" = "Недавние синхронизации";
 "menu_no_history" = "История пуста";
-"menu_pair_device" = "Привязать новое устройство...";
+"menu_pair_device" = "Подключить устройство (QR-код)...";
+"menu_all_history" = "Вся история...";
+"menu_open_folder" = "Открыть папку файлов";
+"menu_empty_title" = "История пуста";
+"menu_empty_subtitle" = "Скопированные данные появятся здесь";
 "menu_allow_history" = "Разрешить историю буфера";
 "menu_settings" = "Настройки...";
 "menu_quit" = "Выйти из AirPaste";
+
+"history_title" = "История буфера и файлов";
+"history_search_placeholder" = "Поиск по истории...";
+"history_filter_all" = "Все";
+"history_filter_text" = "Текст";
+"history_filter_images" = "Фото";
+"history_filter_files" = "Файлы";
+"history_empty_title" = "История пуста";
+"history_empty_subtitle" = "Синхронизированные данные с ваших устройств появятся здесь.";
+"history_not_found" = "Ничего не найдено.";
+"history_select_prompt" = "Выберите запись из списка для просмотра";
+"history_items_count" = "%d объектов";
+"history_clear_all" = "Очистить историю";
+"history_clear_confirm_title" = "Очистить всю историю?";
+"history_clear_confirm_msg" = "Это действие нельзя отменить. Все записи (%d шт.) будут безвозвратно удалены.";
+"history_btn_copy" = "Скопировать";
+"history_btn_copied" = "Скопировано!";
+"history_btn_finder" = "Показать в Finder";
+"history_btn_save" = "Сохранить в Загрузки";
+"history_btn_delete" = "Удалить";
 
 "pair_window_title" = "Привязка к Android";
 "pair_instruction" = "Отсканируйте этот QR-код на вашем Android-устройстве для безопасного подключения.";

@@ -29,12 +29,7 @@ struct DynamicMenuContentView: View {
 
             // ── Элементы истории ───────────────────────────────────────
             if historyManager.items.isEmpty {
-                Text("menu_no_history".localized)
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                MenuEmptyStateView()
             } else {
                 ForEach(historyManager.items) { item in
                     HistoryItemView(item: item) {
@@ -57,5 +52,37 @@ struct DynamicMenuContentView: View {
                     }
             }
         )
+    }
+}
+
+/// Эстетичное и пропорциональное пустое состояние для меню строки состояния (10 эвристик Нильсона)
+struct MenuEmptyStateView: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.secondary.opacity(0.12))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "tray")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+            
+            VStack(alignment: .leading, spacing: 2) {
+                Text("menu_empty_title".localized)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.primary)
+                
+                Text("menu_empty_subtitle".localized)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

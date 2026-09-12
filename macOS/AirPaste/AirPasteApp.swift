@@ -282,17 +282,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ── Заголовок «Недавние синхронизации» ──────────────────────────
         let headerItem = NSMenuItem()
         let headerView = NSHostingView(rootView:
-            Text("menu_recent_syncs".localized)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 16)
-                .padding(.trailing, 10)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
+            HStack {
+                Text("menu_recent_syncs".localized.uppercased())
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.secondary)
+                    .tracking(0.5)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
         )
         headerView.autoresizingMask = [.width]
-        headerView.frame = NSRect(x: 0, y: 0, width: 360, height: 22)
+        headerView.frame = NSRect(x: 0, y: 0, width: 340, height: 20)
         headerItem.view = headerView
         insert(headerItem)
 
@@ -300,16 +302,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let items = HistoryManager.shared.items
         if items.isEmpty {
             let emptyItem = NSMenuItem()
-            let emptyView = NSHostingView(rootView:
-                Text("menu_no_history".localized)
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-            )
+            let emptyView = NSHostingView(rootView: MenuEmptyStateView())
             emptyView.autoresizingMask = [.width]
-            emptyView.frame = NSRect(x: 0, y: 0, width: 360, height: 24)
+            emptyView.frame = NSRect(x: 0, y: 0, width: 340, height: 48)
             emptyItem.view = emptyView
             insert(emptyItem)
         } else {
@@ -333,31 +328,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menuItem.view = itemView
                 insert(menuItem)
             }
-            
-            // Кнопка «Вся история...» — показываем всегда, если история есть
-            let allHistoryItem = NSMenuItem(
-                title: "Вся история...",
-                action: #selector(openHistoryWindow),
-                keyEquivalent: "h"
-            )
-            allHistoryItem.target = self
-            allHistoryItem.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
-            insert(allHistoryItem)
         }
-
-        insert(NSMenuItem.separator())
+        
+        // Кнопка «Вся история...» — доступна всегда для прямого перехода
+        let allHistoryItem = NSMenuItem(
+            title: "menu_all_history".localized,
+            action: #selector(openHistoryWindow),
+            keyEquivalent: "h"
+        )
+        allHistoryItem.target = self
+        allHistoryItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        insert(allHistoryItem)
     }
     
     func setupMenu() {
         let menu = statusMenu
-        menu.minimumWidth = 360
+        menu.minimumWidth = 340
         menu.removeAllItems()
 
-        // Статус
+        // Статус подключения
         let statusItem = NSMenuItem()
         let statusView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
         let hostingView = NSHostingView(rootView: statusView)
-        hostingView.frame = NSRect(x: 0, y: 0, width: 360, height: 26)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 340, height: 32)
         statusItem.view = hostingView
         
         menu.addItem(statusItem)
@@ -370,16 +363,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         historyStartIndex = menu.items.count
 
         // Динамическая часть строится через rebuildHistorySection()
-        // Сначала ставим нижние статичные пункты-якоря
+        // Сепаратор-маркер границы истории и статичных пунктов меню
+        menu.addItem(NSMenuItem.separator())
+
+        // Кнопка подключения устройств
         let pairItem = NSMenuItem(title: "menu_pair_device".localized, action: #selector(showPairingCode), keyEquivalent: "p")
-        menu.addItem(NSMenuItem.separator())
+        pairItem.image = NSImage(systemSymbolName: "qrcode", accessibilityDescription: nil)
         menu.addItem(pairItem)
+
         menu.addItem(NSMenuItem.separator())
-        let openFolderItem = NSMenuItem(title: "Открыть папку файлов", action: #selector(openSavedFilesFolder), keyEquivalent: "o")
+
+        let openFolderItem = NSMenuItem(title: "menu_open_folder".localized, action: #selector(openSavedFilesFolder), keyEquivalent: "o")
         openFolderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
         menu.addItem(openFolderItem)
-        menu.addItem(NSMenuItem(title: "menu_settings".localized, action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem(title: "menu_quit".localized, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+
+        let settingsItem = NSMenuItem(title: "menu_settings".localized, action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        menu.addItem(settingsItem)
+
+        let quitItem = NSMenuItem(title: "menu_quit".localized, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
+        menu.addItem(quitItem)
 
         // Сразу строим историю
         rebuildHistorySection()
@@ -532,21 +536,36 @@ struct StatusMenuItemView: View {
     
     var body: some View {
         HStack(spacing: 8) {
+            Image(systemName: isP2PConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(isP2PConnected ? .green : .secondary)
+
             Text(currentStatus == "Waiting for connection..." 
                  ? "menu_status_waiting".localized 
                  : "menu_status_connected".localized(with: currentStatus))
-                .font(.system(size: 14))
+                .font(.system(size: 12.5, weight: .medium))
                 .lineLimit(1)
             
-            Spacer()
+            Spacer(minLength: 4)
             
-            Image(systemName: isP2PConnected ? "bolt.fill" : "bolt.slash.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(isP2PConnected ? .green : .secondary)
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(isP2PConnected ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(isP2PConnected ? "P2P" : "LAN")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule()
+                    .fill(Color.secondary.opacity(0.12))
+            )
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .frame(width: 360, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

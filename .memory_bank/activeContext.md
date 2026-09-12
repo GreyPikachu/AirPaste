@@ -25,14 +25,12 @@
 
 ### Текущий активный фокус (Active Focus):
 1. **TASK-013 (macOS UI/UX и Отказоустойчивость передачи):**
-   * **Статус:** Код написан Разработчиком (Coder). Ожидает запуска Агента-Тестировщика (QA Tester).
-   * **Ветка:** `feature/transfer-resilience-and-settings-redesign` (базовый коммит `7810b3c` с тегом `local-transfer-stable-7810b3c`).
-   * **Реализовано:**
-     - Устранение бага зависшей загрузки в `FileTransferManager.swift` (отмена `NWConnection`, закрытие `FileHandle`, 15с Watchdog, Staging `.part`, удаление дедлока `DispatchQueue.main.sync`).
-     - Создание `SettingsViewModel.swift` (чистая изоляция UI от бэкенда).
-     - Полный редизайн `SettingsView.swift` по 10 эвристикам Нильсона и Liquid Glass на `NavigationSplitView`.
-     - Обновление `ActiveTransfersView.swift` (индикация байт, плавная анимация, кнопка отмены).
-2. **Следующий шаг:** Переключение на маску **Тестировщика (QA Tester)** для проверки компиляции и регрессий.
+   * **Статус:** ЗАВЕРШЕНО И ЗАКОММИЧЕНО (коммит `b559d46` в ветке `feature/transfer-resilience-and-settings-redesign`). Сборка `xcodebuild` проверена QA Tester (**BUILD SUCCEEDED**). Установлены `AirPaste Stable.app` и `AirPaste Beta.app`.
+2. **TASK-016 (Swarm 2.0 Сессия 04: Редизайн Menu Bar и окна «Вся история» по 10 эвристикам Нильсона):**
+   * **Статус:** ЗАВЕРШЕНО. Реализованы `MenuEmptyStateView`, нативный `NavigationSplitView` в `HistoryWindowView.swift`, локализация строк, выровненные SF Symbols и восстановлена кнопка «Подключить устройство (QR-код)...» (⌘P).
+   * **Развертывание:** Сборка `AirPaste Beta.app` скомпилирована, установлена в `/Applications/AirPaste Beta.app` и подписана.
+   * **Следующий шаг:** Переключение на роль **Интегратор (Integrator)** для коммита изменений в ветку `feature/transfer-resilience-and-settings-redesign` после подтверждения пользователя.
+
 
 
 

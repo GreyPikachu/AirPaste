@@ -30,4 +30,8 @@
 - [x] **TASK-014:** Редизайн окна настроек `SettingsView.swift` по 10 эвристикам Нильсона и Liquid Glass на базе `NavigationSplitView` с изоляцией через `SettingsViewModel`.
 - [x] **TASK-015:** Обновление `ActiveTransfersView.swift` (индикация байт через `ByteCountFormatter`, плавная анимация, мгновенный отклик при отмене).
 
+### Эпик 6: Редизайн Menu Bar и окна «Вся история» (P1 — Native macOS UI/UX & Nielsen Heuristics)
+- [x] **TASK-016:** Редизайн интерфейса строки состояния Menu Bar (симметричные SF Symbols, эстетичный Empty State, сквозная локализация, восстановление кнопки подключения устройств) и полная переработка окна «Вся история» (`HistoryWindowView.swift`) на нативном `NavigationSplitView` с фильтрами, системным поиском и устранением паразитного блюра.
+
+
 

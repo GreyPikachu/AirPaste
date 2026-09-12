@@ -4,9 +4,33 @@
 "menu_recent_syncs" = "Recent Syncs";
 "menu_no_history" = "No history yet";
 "menu_pair_device" = "Pair New Device...";
+"menu_all_history" = "All History...";
+"menu_open_folder" = "Open Saved Files";
+"menu_empty_title" = "No History Yet";
+"menu_empty_subtitle" = "Copied texts and files will appear here";
 "menu_allow_history" = "Allow 3rd-party History";
 "menu_settings" = "Settings...";
 "menu_quit" = "Quit AirPaste";
+
+"history_title" = "Clipboard & File History";
+"history_search_placeholder" = "Search history...";
+"history_filter_all" = "All";
+"history_filter_text" = "Text";
+"history_filter_images" = "Images";
+"history_filter_files" = "Files";
+"history_empty_title" = "No History";
+"history_empty_subtitle" = "Synced items from your devices will appear here.";
+"history_not_found" = "No matching items found.";
+"history_select_prompt" = "Select an item to view details";
+"history_items_count" = "%d items";
+"history_clear_all" = "Clear History";
+"history_clear_confirm_title" = "Clear All History?";
+"history_clear_confirm_msg" = "This action cannot be undone. All %d records will be permanently removed.";
+"history_btn_copy" = "Copy";
+"history_btn_copied" = "Copied!";
+"history_btn_finder" = "Show in Finder";
+"history_btn_save" = "Save to Downloads";
+"history_btn_delete" = "Delete";
 
 "pair_window_title" = "Pair with Android";
 "pair_instruction" = "Scan this QR code on your Android device to establish a secure link.";
