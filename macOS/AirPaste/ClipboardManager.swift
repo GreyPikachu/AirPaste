@@ -1,5 +1,7 @@
 import AppKit
 import OSLog
+import ImageIO
+import UniformTypeIdentifiers
 
 class ClipboardManager {
     static let shared = ClipboardManager()
@@ -28,8 +30,8 @@ class ClipboardManager {
         // Пытаемся определить тип данных: Текст или Изображение
         if let text = String(data: data, encoding: .utf8) {
             copyText(text)
-        } else if let image = NSImage(data: data) {
-            copyImage(image)
+        } else if NSImage(data: data) != nil {
+            copyImageFromData(data)
         } else {
             logger.error("Unsupported data format received")
         }
@@ -125,9 +127,74 @@ class ClipboardManager {
         logger.info("Image copied without history update")
     }
     
-    /// Copies image from raw bytes (WebP, PNG, JPEG) to clipboard.
-    /// Used when NetworkService receives image data from Android.
-    /// NSImage on macOS 11+ supports WebP natively.
+    // MARK: - Image Transcoding & Format Detection
+    
+    private func isJPEG(data: Data) -> Bool {
+        return data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+    }
+    
+    private func isPNG(data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        return data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+               data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
+    }
+    
+    private func isWebP(data: Data) -> Bool {
+        guard data.count >= 12 else { return false }
+        let riff = data.prefix(4)
+        let webp = data.subdata(in: 8..<12)
+        return riff == Data("RIFF".utf8) && webp == Data("WEBP".utf8)
+    }
+
+    /// Transcodes an NSImage to high-quality Baseline JPEG (0.88 quality)
+    private func transcodeToJPEG(image: NSImage, quality: Double = 0.88) -> Data? {
+        autoreleasepool {
+            if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                let mutableData = NSMutableData()
+                if let destination = CGImageDestinationCreateWithData(mutableData as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) {
+                    let options: [CFString: Any] = [
+                        kCGImageDestinationLossyCompressionQuality: quality
+                    ]
+                    CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+                    if CGImageDestinationFinalize(destination) {
+                        return mutableData as Data
+                    }
+                }
+            }
+            
+            // Fallback via NSBitmapImageRep
+            if let tiff = image.tiffRepresentation,
+               let bitmap = NSBitmapImageRep(data: tiff) {
+                return bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality])
+            }
+            return nil
+        }
+    }
+
+    /// Transcodes an NSImage to PNG (lossless, preserving transparency)
+    private func transcodeToPNG(image: NSImage) -> Data? {
+        autoreleasepool {
+            if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                let mutableData = NSMutableData()
+                if let destination = CGImageDestinationCreateWithData(mutableData as CFMutableData, UTType.png.identifier as CFString, 1, nil) {
+                    CGImageDestinationAddImage(destination, cgImage, nil)
+                    if CGImageDestinationFinalize(destination) {
+                        return mutableData as Data
+                    }
+                }
+            }
+            
+            // Fallback via NSBitmapImageRep
+            if let tiff = image.tiffRepresentation,
+               let bitmap = NSBitmapImageRep(data: tiff) {
+                return bitmap.representation(using: .png, properties: [:])
+            }
+            return nil
+        }
+    }
+
+    /// Copies image from raw bytes (WebP, PNG, JPEG) to clipboard and saves with native encoding.
+    /// Transcodes WebP to Baseline JPEG or PNG for instant Finder thumbnails and QuickLook compatibility.
     func copyImageFromData(_ data: Data, isScreenshot: Bool = false) {
         guard let image = NSImage(data: data) else {
             logger.error("Failed to create NSImage from received data (\(data.count) bytes)")
@@ -148,7 +215,25 @@ class ClipboardManager {
             try? FileManager.default.createDirectory(at: savedDirURL, withIntermediateDirectories: true)
         }
         
-        let ext = isScreenshot ? "png" : "jpg"
+        let ext: String
+        let fileData: Data
+        
+        if isScreenshot {
+            ext = "png"
+            if isPNG(data: data) {
+                fileData = data
+            } else {
+                fileData = transcodeToPNG(image: image) ?? data
+            }
+        } else {
+            ext = "jpg"
+            if isJPEG(data: data) {
+                fileData = data
+            } else {
+                fileData = transcodeToJPEG(image: image, quality: 0.88) ?? data
+            }
+        }
+        
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let dateString = formatter.string(from: Date())
@@ -162,9 +247,14 @@ class ClipboardManager {
             counter += 1
         }
         
-        try? data.write(to: fileURL)
+        do {
+            try fileData.write(to: fileURL, options: .atomic)
+            logger.info("Image written atomically to \(fileURL.path) (\(fileData.count) bytes, original: \(data.count) bytes)")
+        } catch {
+            logger.error("Failed to atomically write image to \(fileURL.path): \(error.localizedDescription)")
+        }
         
-        logger.info("Image decoded from \(data.count) bytes: \(Int(image.size.width))x\(Int(image.size.height))")
+        logger.info("Image decoded: \(Int(image.size.width))x\(Int(image.size.height)), saved as \(ext)")
         
         let prefix = isScreenshot ? "history_screenshot".localized : "history_photo".localized
         let historyText = "\(prefix) - \(dateString)"
