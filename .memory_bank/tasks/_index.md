@@ -41,3 +41,4 @@
 
 ### Эпик 8: Отказоустойчивое логирование и диагностика (P1 — Resilient Logging & Diagnostics)
 - [x] **TASK-021:** Отказоустойчивый файл-логгер и система диагностики для macOS (`FileLogger.swift`, `AppLogger.swift`, `SettingsView.swift`).
+- [x] **TASK-022:** Устранение состояния гонки при захвате скриншотов на Android (`MediaSentinel.kt`, `IS_PENDING`, debounce, deduplication).

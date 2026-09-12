@@ -20,6 +20,8 @@ Android/.cxx/
 # General
 *.log
 *.bak
+*.apk
+Android/backups/
 
 # AI & Agents
 .gemini/
