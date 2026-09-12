@@ -411,6 +411,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     
     @objc func showPairingCode() {
+        if let existing = pairingWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        
         let hasExistingKey = SecurityManager.shared.currentKey != nil
         let base64Key = SecurityManager.shared.getCurrentOrGeneratePairingCode()
         
@@ -428,18 +434,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let defaultName = Host.current().localizedName ?? "My Mac"
         let savedName = UserDefaults.standard.string(forKey: "device_name") ?? defaultName
         
-        let code = "airpaste:\(base64Key):\(ip):\(port):\(savedName)"
-        
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 400),
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 530),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "pair_window_title".localized
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.center()
+        
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            self?.pairingWindow = nil
+        }
         
         let pairingView = PairingView(
             base64Key: base64Key,

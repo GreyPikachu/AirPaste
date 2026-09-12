@@ -32,9 +32,13 @@
 "history_btn_save" = "Save to Downloads";
 "history_btn_delete" = "Delete";
 
-"pair_window_title" = "Pair with Android";
-"pair_instruction" = "Scan this QR code on your Android device to establish a secure link.";
-"pair_done" = "Done";
+"pair_window_title" = "Device Pairing";
+"pair_instruction" = "Scan this QR code with the AirPaste app on your phone to link securely.";
+"pair_done" = "Close";
+"pair_copy_code" = "Copy Pairing Link";
+"pair_copied" = "Copied!";
+"pair_security" = "End-to-End AES-256 Encrypted";
+
 
 "settings_title" = "AirPaste Settings";
 "settings_mac_name" = "Mac Name";

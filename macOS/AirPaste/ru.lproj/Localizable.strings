@@ -32,9 +32,13 @@
 "history_btn_save" = "Сохранить в Загрузки";
 "history_btn_delete" = "Удалить";
 
-"pair_window_title" = "Привязка к Android";
-"pair_instruction" = "Отсканируйте этот QR-код на вашем Android-устройстве для безопасного подключения.";
-"pair_done" = "Готово";
+"pair_window_title" = "Привязка устройства";
+"pair_instruction" = "Отсканируйте этот QR-код в приложении AirPaste на телефоне для безопасного сопряжения.";
+"pair_done" = "Закрыть";
+"pair_copy_code" = "Скопировать код";
+"pair_copied" = "Скопировано!";
+"pair_security" = "Сквозное шифрование AES-256";
+
 
 "settings_title" = "Настройки AirPaste";
 "settings_mac_name" = "Имя Mac";

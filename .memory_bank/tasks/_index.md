@@ -36,7 +36,7 @@
 ### Эпик 7: Finder Reveal, Превью изображений, Окно QR и Полировка Настроек (P1 — UI/UX & Media Pipeline)
 - [x] **TASK-017:** Reveal in Finder при клике по фото/файлу в Menu Bar без загрязнения буфера обмена (`AirPasteApp.swift`, `HistoryMenuItemView.swift`).
 - [x] **TASK-018:** Транскодирование входящих WebP в валидный Baseline JPEG и атомарная запись для мгновенных миниатюр в Finder (`ClipboardManager.swift`).
-- [ ] **TASK-019:** Полный редизайн окна сопряжения и QR-кода на Liquid Glass с тактильным откликом и защитой от утечек GPU (`PairingView.swift`, `AirPasteApp.swift`).
+- [x] **TASK-019:** Полный редизайн окна сопряжения и QR-кода на Liquid Glass с тактильным откликом и защитой от утечек GPU (`PairingView.swift`, `AirPasteApp.swift`).
 - [ ] **TASK-020:** Выравнивание ширины карточек в `SettingsView.swift` и завершение локализации вкладок и заголовков настроек.
 
 ### Эпик 8: Отказоустойчивое логирование и диагностика (P1 — Resilient Logging & Diagnostics)
