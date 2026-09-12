@@ -45,3 +45,7 @@
 ### Эпик 9: Полная переработка интерфейса Android и исследование UI/UX MCP (P2 — Future Modern Android UI & Chat Feed)
 - [ ] **TASK-023:** Исследование UI/UX MCP инструментов, редизайн интерфейса Android (Jetpack Compose, анимации, чаты устройств, настройки и встроенные логи).
 
+### Эпик 10: Автономная активация и онбординг Android (P2 — On-Device ADB Activation & Zero-PC Setup)
+- [ ] **TASK-025:** Автономная локальная активация разрешений на Android (On-Device Wireless ADB / Self-Pairing без ПК и Shizuku) с однократной персистентной фиксацией прав.
+
+
