@@ -554,6 +554,7 @@ struct StatusMenuItemView: View {
             Image(systemName: isP2PConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(isP2PConnected ? .green : .secondary)
+                .frame(width: 14, alignment: .center)
 
             Text(currentStatus == "Waiting for connection..." 
                  ? "menu_status_waiting".localized 
@@ -578,7 +579,8 @@ struct StatusMenuItemView: View {
                     .fill(Color.secondary.opacity(0.12))
             )
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
