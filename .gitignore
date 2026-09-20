@@ -26,6 +26,7 @@ Android/backups/
 # AI & Agents
 .gemini/
 .agents/
+.memory_bank/
 GEMINI.md
 AirPaste.md
 FirebaseCloudStoragePlan.md
