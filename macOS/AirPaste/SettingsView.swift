@@ -424,10 +424,7 @@ struct NetworkSettingsSection: View {
             // Cloud Relay Card (TASK-028)
             SettingsCard(title: "Облачный ретранслятор (Cloud Relay)", icon: "cloud.fill", iconColor: .indigo) {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: Binding(
-                        get: { viewModel.isCloudRelayEnabled },
-                        set: { viewModel.saveCloudRelayToggle(enabled: $0) }
-                    )) {
+                    HStack(alignment: .center) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Использовать Cloud Relay (Firebase)")
                                 .font(.body)
@@ -435,8 +432,14 @@ struct NetworkSettingsSection: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.isCloudRelayEnabled },
+                            set: { viewModel.saveCloudRelayToggle(enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle())
                     }
-                    .toggleStyle(SwitchToggleStyle())
                     
                     if viewModel.isCloudRelayEnabled {
                         Divider()
@@ -472,7 +475,7 @@ struct NetworkSettingsSection: View {
                                         } else {
                                             Image(systemName: "checkmark.circle")
                                         }
-                                        Text("Протестировать и сохранить")
+                                        Text("Протестировать")
                                     }
                                 }
                                 .disabled(viewModel.isTestingCloudRelay)
@@ -480,7 +483,7 @@ struct NetworkSettingsSection: View {
                                 Button {
                                     viewModel.showCloudRelayGuide = true
                                 } label: {
-                                    Label("Инструкция по настройке", systemImage: "questionmark.circle")
+                                    Label("Инструкция", systemImage: "questionmark.circle")
                                 }
                                 
                                 Spacer()
@@ -509,7 +512,7 @@ struct NetworkSettingsSection: View {
             // Diagnostics & Logging Card (TASK-021)
             SettingsCard(title: "Диагностика и Логирование", icon: "doc.text.magnifyingglass", iconColor: .blue) {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: $viewModel.isDebugLogging) {
+                    HStack(alignment: .center) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Режим подробной отладки (Debug Mode)")
                                 .font(.body)
@@ -517,8 +520,11 @@ struct NetworkSettingsSection: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                        Spacer()
+                        Toggle("", isOn: $viewModel.isDebugLogging)
+                            .labelsHidden()
+                            .toggleStyle(SwitchToggleStyle())
                     }
-                    .toggleStyle(SwitchToggleStyle())
                     
                     Divider()
                     

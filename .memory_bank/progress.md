@@ -110,7 +110,12 @@
   6. **Отказоустойчивость сокетов на Android ([`FirebaseCloudRelay.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/FirebaseCloudRelay.kt) и [`WebRTCSignalingClient.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/WebRTCSignalingClient.kt)):**
      - Установлены таймауты `connectTimeout = 10000` и `readTimeout = 10000`.
      - Все вызовы `disconnect()` защищены блоками `finally`.
+  7. **Полировка эргономики и симметрии настроек ([`SettingsView.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/SettingsView.swift)):**
+     - Симметрия тумблеров: контейнер `HStack(alignment: .center)` со `Spacer()` и `.labelsHidden()` прижимает переключатель Cloud Relay и переключатель режима отладки строго к правому краю карточек по одной вертикали.
+     - Оптимизация кнопок: текст сокращен до «Протестировать» и «Инструкция», исключив усечение надписей многоточием (`...`).
 * **Результаты верификации QA:**
   - macOS сборка: **BUILD SUCCEEDED**.
+  - Развертывание: обновлено в `/Applications/AirPaste Beta.app`.
+  - Визуальный контроль: проверено скриншотом в реальном окне приложения.
   - Android сборка: **BUILD SUCCESSFUL**.
   - Модульные тесты: **testDebugUnitTest SUCCESSFUL**.

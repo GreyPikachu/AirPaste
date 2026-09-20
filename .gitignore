@@ -34,3 +34,6 @@ FirebaseCloudStoragePlan.md
 local_secrets.json
 macOS/AirPaste/GoogleService-Info.plist
 Android/app/google-services.json
+
+# Test Screenshots
+macOS/settings_*.png
