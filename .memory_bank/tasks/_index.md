@@ -49,4 +49,10 @@
 ### Эпик 10: Автономная активация и онбординг Android (P2 — On-Device ADB Activation & Zero-PC Setup)
 - [ ] **TASK-025:** Автономная локальная активация разрешений на Android (On-Device Wireless ADB / Self-Pairing без ПК и Shizuku) с однократной персистентной фиксацией прав.
 
+### Эпик 11: Бесшовная непрерывность контекста (P2 — AirPaste Handoff & Context Continuity)
+- [ ] **TASK-027:** [Бесшовная передача контекста активности (AirPaste Handoff: YouTube, Web-браузеры, активные вкладки) без ручного шеринга](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/027-airpaste-handoff-active-context-continuity.md) с отображением карточки продолжения в строке меню macOS.
+
+### Эпик 12: Настраиваемый Cloud Relay и изоляция секретов (P1 — BYOK Cloud Relay & Secret Isolation)
+- [x] **TASK-028:** [Настраиваемый Cloud Relay (BYOK), изоляция ключей, валидатор подключения и интерактивное руководство](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/028-custom-cloud-relay-byok-and-secret-isolation.md)
+
 

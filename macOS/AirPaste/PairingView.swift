@@ -15,7 +15,12 @@ struct PairingView: View {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     
     var qrCodeData: String {
-        "airpaste:\(base64Key):\(ipAddress):\(port):\(deviceName)"
+        let relay = CloudRelayManager.shared
+        if relay.isEnabled && !relay.projectId.isEmpty && !relay.apiKey.isEmpty {
+            return "airpaste:\(base64Key):\(ipAddress):\(port):\(deviceName):\(relay.projectId):\(relay.apiKey):1"
+        } else {
+            return "airpaste:\(base64Key):\(ipAddress):\(port):\(deviceName)"
+        }
     }
     
     var body: some View {

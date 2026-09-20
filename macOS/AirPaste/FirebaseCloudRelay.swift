@@ -17,10 +17,33 @@ class FirebaseCloudRelay {
         set { UserDefaults.standard.set(Double(newValue), forKey: "cloudRelayLastTimestamp_\(roomId ?? "")") }
     }
 
+    private var lastSharedSecret: SymmetricKey?
+
     init() {
+        configureFirebaseIfNeeded()
+        
+        NotificationCenter.default.addObserver(forName: Notification.Name("CloudRelayConfigChanged"), object: nil, queue: .main) { [weak self] _ in
+            self?.handleConfigChanged()
+        }
+    }
+    
+    private func configureFirebaseIfNeeded() {
         if FirebaseApp.app() == nil {
-            FirebaseApp.configure()
-            logger.info("Firebase configured")
+            let relay = CloudRelayManager.shared
+            if !relay.projectId.isEmpty && !relay.apiKey.isEmpty {
+                let options = FirebaseOptions(googleAppID: "1:290119471573:ios:c92e5168027bf9cfb46d5c", gcmSenderID: "290119471573")
+                options.projectID = relay.projectId
+                options.apiKey = relay.apiKey
+                options.storageBucket = "\(relay.projectId).firebasestorage.app"
+                FirebaseApp.configure(options: options)
+                logger.info("Firebase configured with dynamic credentials for project: \(relay.projectId)")
+            } else if let filePath = Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist"),
+                      let options = FirebaseOptions(contentsOfFile: filePath) {
+                FirebaseApp.configure(options: options)
+                logger.info("Firebase configured from bundled GoogleService-Info.plist")
+            } else {
+                logger.info("Firebase not configured: credentials not provided in settings")
+            }
         }
         
         do {
@@ -32,6 +55,15 @@ class FirebaseCloudRelay {
 
     func start(sharedSecret: SymmetricKey, onDataReceived: @escaping (UInt8, Data) -> Void) {
         self.onDataReceived = onDataReceived
+        self.lastSharedSecret = sharedSecret
+        
+        configureFirebaseIfNeeded()
+        
+        guard CloudRelayManager.shared.isEnabled, FirebaseApp.app() != nil else {
+            self.logger.info("Cloud Relay is disabled or not configured. Idle.")
+            return
+        }
+        
         self.db = Firestore.firestore()
         
         // Calculate roomId: SHA-256 of the symmetric key
@@ -41,6 +73,39 @@ class FirebaseCloudRelay {
         
         self.logger.info("Listening to Cloud Relay room: \(self.roomId!)")
         self.listenToRelay()
+    }
+    
+    func stop() {
+        listenerRegistration?.remove()
+        listenerRegistration = nil
+        logger.info("Stopped listening to Cloud Relay")
+    }
+    
+    private func handleConfigChanged() {
+        stop()
+        let relay = CloudRelayManager.shared
+        guard relay.isEnabled, !relay.projectId.isEmpty, !relay.apiKey.isEmpty else {
+            logger.info("Cloud Relay disabled or credentials cleared.")
+            return
+        }
+        
+        if let currentApp = FirebaseApp.app(),
+           (currentApp.options.projectID != relay.projectId || currentApp.options.apiKey != relay.apiKey) {
+            logger.info("Re-configuring FirebaseApp for updated project credentials: \(relay.projectId)")
+            currentApp.delete { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.reconnectWithNewConfig()
+                }
+            }
+        } else {
+            reconnectWithNewConfig()
+        }
+    }
+    
+    private func reconnectWithNewConfig() {
+        if let secret = lastSharedSecret, let onData = onDataReceived {
+            start(sharedSecret: secret, onDataReceived: onData)
+        }
     }
 
     private func listenToRelay() {
@@ -123,11 +188,5 @@ class FirebaseCloudRelay {
                 // Pass to callback
                 self.onDataReceived?(UInt8(typeInt), payload)
             }
-    }
-
-    func stop() {
-        listenerRegistration?.remove()
-        listenerRegistration = nil
-        logger.info("Stopped listening to Cloud Relay")
     }
 }

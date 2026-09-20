@@ -354,6 +354,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusItem = NSMenuItem()
         let statusView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
         let hostingView = NSHostingView(rootView: statusView)
+        hostingView.autoresizingMask = [.width]
         hostingView.frame = NSRect(x: 0, y: 0, width: 340, height: 32)
         statusItem.view = hostingView
         
@@ -577,7 +578,7 @@ struct StatusMenuItemView: View {
                     .fill(Color.secondary.opacity(0.12))
             )
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

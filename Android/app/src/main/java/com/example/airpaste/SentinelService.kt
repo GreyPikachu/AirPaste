@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -31,6 +33,7 @@ class SentinelService : Service() {
     }
 
     private var mediaSentinel: MediaSentinel? = null
+    private var logcatWatcher: LogcatWatcher? = null
     private var nsdHelper: NsdHelper? = null
     private val networkClient = NetworkClient()
     private val imageCompressor = ImageCompressor()
@@ -51,6 +54,8 @@ class SentinelService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var lastDirectClipText: String? = null
+    private var lastDirectClipTime = 0L
     
     private val clipboardReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -70,8 +75,13 @@ class SentinelService : Service() {
                     Log.i(TAG, "Received clipboard/shared uri: $uri")
                     sendFileOrMedia(uri)
                 } else if (text != null) {
-                    Log.i(TAG, "Received clipboard/shared text: ${text.take(20)}...")
-                    sendText(text)
+                    if (text != lastDirectClipText) {
+                        lastDirectClipText = text
+                        Log.i(TAG, "Received clipboard/shared text: ${text.take(20)}...")
+                        sendText(text)
+                    } else {
+                        Log.d(TAG, "Ignoring duplicate text from receiver")
+                    }
                 }
             }
         }
@@ -84,9 +94,14 @@ class SentinelService : Service() {
         networkClient.cryptoManager = cryptoManager
         
         val secretBytes = cryptoManager.getSharedSecretBytes()
-        if (secretBytes != null) {
-            cloudRelay = FirebaseCloudRelay(secretBytes)
-            webRtcClient = WebRTCSignalingClient(secretBytes, this)
+        val prefs = getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+        val relayEnabled = prefs.getBoolean("cloud_relay_enabled", false)
+        val relayProj = prefs.getString("cloud_relay_project_id", "") ?: ""
+        val relayKey = prefs.getString("cloud_relay_api_key", "") ?: ""
+        
+        if (secretBytes != null && relayEnabled && relayProj.isNotEmpty()) {
+            cloudRelay = FirebaseCloudRelay(secretBytes, relayProj, relayKey)
+            webRtcClient = WebRTCSignalingClient(secretBytes, this, relayProj, relayKey)
             webRtcClient?.connect()
         } else {
             cloudRelay = CloudRelayStub()
@@ -95,6 +110,8 @@ class SentinelService : Service() {
         acquireMulticastLock()
         setupMediaMonitoring()
         registerClipboardReceiver()
+        setupLogcatWatcher()
+        setupDirectClipboardMonitoring()
         loadDirectConnectionInfo()
         setupNsd()
         setupNetworkChangeMonitor()
@@ -219,31 +236,27 @@ class SentinelService : Service() {
 
     private fun sendText(text: String) {
         val (host, port) = getTargetHostAndPort()
-        AppLogger.i(TAG, "sendText() called. host=$host port=$port text=${LogSanitizer.sanitize(TAG, text)}")
+        Log.i(TAG, "sendText() called. host=$host port=$port textLen=${text.length}")
         val dataBytes = text.toByteArray()
         if (host != null && port != null) {
-            AppLogger.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
+            Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
             networkClient.sendData(host, port, NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (success) {
-                    AppLogger.i(TAG, "Text successfully delivered to $host:$port")
-                } else if (cloudRelay.isAvailable) {
-                    AppLogger.w(TAG, "Local send failed, falling back to Cloud Relay...")
+                if (!success && cloudRelay.isAvailable) {
+                    Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
                     cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { relaySuccess ->
-                        if (relaySuccess) AppLogger.i(TAG, "Text sent via Cloud Relay")
-                        else AppLogger.e(TAG, "Cloud Relay failed to send text")
+                        if (relaySuccess) Log.i(TAG, "Text sent via Cloud Relay")
+                        else Log.e(TAG, "Cloud Relay failed to send text")
                     }
-                } else {
-                    AppLogger.e(TAG, "Failed to send text to $host:$port and Cloud Relay is unavailable")
                 }
             }
         } else if (cloudRelay.isAvailable) {
-            AppLogger.i(TAG, "No local receiver, using Cloud Relay for text")
+            Log.i(TAG, "No local receiver, using Cloud Relay for text")
             cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (success) AppLogger.i(TAG, "Text sent via Cloud Relay")
-                else AppLogger.e(TAG, "Cloud Relay failed to send text")
+                if (success) Log.i(TAG, "Text sent via Cloud Relay")
+                else Log.e(TAG, "Cloud Relay failed to send text")
             }
         } else {
-            AppLogger.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
+            Log.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
         }
     }
 
@@ -396,8 +409,13 @@ class SentinelService : Service() {
         }
 
         if (webRtcClient == null) {
-            webRtcClient = WebRTCSignalingClient(secretBytes, this)
-            webRtcClient?.connect()
+            val prefs = getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+            val relayProj = prefs.getString("cloud_relay_project_id", "") ?: ""
+            val relayKey = prefs.getString("cloud_relay_api_key", "") ?: ""
+            if (relayProj.isNotEmpty()) {
+                webRtcClient = WebRTCSignalingClient(secretBytes, this, relayProj, relayKey)
+                webRtcClient?.connect()
+            }
         }
 
         webRtcClient?.sendFile(
@@ -495,6 +513,50 @@ class SentinelService : Service() {
         mediaSentinel?.start()
     }
 
+    private fun setupLogcatWatcher() {
+        logcatWatcher = LogcatWatcher(this)
+        logcatWatcher?.start()
+    }
+
+    private fun setupDirectClipboardMonitoring() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.addPrimaryClipChangedListener {
+            val now = System.currentTimeMillis()
+            if (now - lastDirectClipTime < 350L) {
+                return@addPrimaryClipChangedListener
+            }
+            lastDirectClipTime = now
+            Log.d(TAG, "Primary clip changed listener triggered")
+            try {
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    val description = clip.description
+                    val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
+                    } else false
+
+                    if (!isSensitive) {
+                        val item = clip.getItemAt(0)
+                        val text = item.text?.toString()
+                        val uri = item.uri
+
+                        if (!text.isNullOrEmpty() && text != lastDirectClipText) {
+                            lastDirectClipText = text
+                            Log.i(TAG, "Direct clipboard text captured natively: ${text.take(20)}...")
+                            sendText(text)
+                        } else if (uri != null) {
+                            Log.i(TAG, "Direct clipboard uri captured natively: $uri")
+                            sendFileOrMedia(uri)
+                        }
+                    } else {
+                        Log.w(TAG, "Sensitive clip data detected, skipping direct sync")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Direct clipboard read failed: ${e.message}")
+            }
+        }
+    }
 
     private fun registerClipboardReceiver() {
         val filter = IntentFilter().apply {
@@ -513,11 +575,16 @@ class SentinelService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "=== onStartCommand() called. intent=$intent flags=$flags startId=$startId ===")
         
-        // Reload crypto key in case it was updated via QR pairing
+        // Reload crypto key and cloud relay settings in case it was updated via QR pairing
         cryptoManager.reloadKey()
         val secretBytes = cryptoManager.getSharedSecretBytes()
-        cloudRelay = if (secretBytes != null) {
-            FirebaseCloudRelay(secretBytes)
+        val prefs = getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+        val relayEnabled = prefs.getBoolean("cloud_relay_enabled", false)
+        val relayProj = prefs.getString("cloud_relay_project_id", "") ?: ""
+        val relayKey = prefs.getString("cloud_relay_api_key", "") ?: ""
+
+        cloudRelay = if (secretBytes != null && relayEnabled && relayProj.isNotEmpty()) {
+            FirebaseCloudRelay(secretBytes, relayProj, relayKey)
         } else {
             CloudRelayStub()
         }
@@ -538,9 +605,9 @@ class SentinelService : Service() {
             
             // Перезапуск WebRTC клиента с новым ключом для P2P
             val newSecretBytes = cryptoManager.getSharedSecretBytes()
-            if (newSecretBytes != null) {
+            if (newSecretBytes != null && relayEnabled && relayProj.isNotEmpty()) {
                 webRtcClient?.cleanup()
-                webRtcClient = WebRTCSignalingClient(newSecretBytes, this)
+                webRtcClient = WebRTCSignalingClient(newSecretBytes, this, relayProj, relayKey)
                 webRtcClient?.connect()
                 Log.i(TAG, "WebRTC client restarted with new key after pairing")
             }
@@ -671,6 +738,7 @@ class SentinelService : Service() {
     override fun onDestroy() {
         Log.d(TAG, "Service stopping...")
         mediaSentinel?.stop()
+        logcatWatcher?.stop()
         nsdHelper?.stopDiscovery()
         handler.removeCallbacksAndMessages(null)
         

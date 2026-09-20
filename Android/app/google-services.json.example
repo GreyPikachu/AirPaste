@@ -1,13 +1,13 @@
 {
   "project_info": {
-    "project_number": "290119471573",
-    "project_id": "airpaste-relay-1e99b",
-    "storage_bucket": "airpaste-relay-1e99b.firebasestorage.app"
+    "project_number": "000000000000",
+    "project_id": "your-firebase-project-id",
+    "storage_bucket": "your-firebase-project-id.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:290119471573:android:7876ee97fa347f5cb46d5c",
+        "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
         "android_client_info": {
           "package_name": "com.example.airpaste"
         }
@@ -15,7 +15,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "REDACTED_FIREBASE_API_KEY"
+          "current_key": "YOUR_FIREBASE_API_KEY"
         }
       ],
       "services": {

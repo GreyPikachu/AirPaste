@@ -29,3 +29,8 @@ Android/backups/
 GEMINI.md
 AirPaste.md
 FirebaseCloudStoragePlan.md
+
+# Secrets & Firebase Configs
+local_secrets.json
+macOS/AirPaste/GoogleService-Info.plist
+Android/app/google-services.json

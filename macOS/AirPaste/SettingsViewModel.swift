@@ -51,6 +51,15 @@ class SettingsViewModel: ObservableObject {
     }
     @Published var logFileSizeDescription: String = "0 КБ"
     
+    // Cloud Relay (TASK-028)
+    @Published var isCloudRelayEnabled: Bool
+    @Published var cloudRelayProjectId: String
+    @Published var cloudRelayApiKey: String
+    @Published var isTestingCloudRelay: Bool = false
+    @Published var cloudRelayTestStatusText: String = ""
+    @Published var cloudRelayTestSuccess: Bool? = nil
+    @Published var showCloudRelayGuide: Bool = false
+    
     // Alert flags
     @Published var showResetConfirm: Bool = false
     @Published var showClearHistoryConfirm: Bool = false
@@ -70,6 +79,11 @@ class SettingsViewModel: ObservableObject {
         self.saveDirectory = UserDefaults.standard.string(forKey: "save_directory") ?? defaultDir
         self.historyLimit = HistoryManager.shared.limit
         self.isDebugLogging = FileLogger.shared.isDebugEnabled
+        
+        let relay = CloudRelayManager.shared
+        self.isCloudRelayEnabled = relay.isEnabled
+        self.cloudRelayProjectId = relay.projectId
+        self.cloudRelayApiKey = relay.apiKey
         
         refreshNetworkInfo()
         validateDirectoryAccess()
@@ -190,5 +204,46 @@ class SettingsViewModel: ObservableObject {
     
     func updateDeviceAlias(id: UUID, newAlias: String) {
         DeviceManager.shared.updateAlias(id: id, newAlias: newAlias)
+    }
+    
+    // MARK: - Cloud Relay (TASK-028)
+    
+    func saveCloudRelayToggle(enabled: Bool) {
+        self.isCloudRelayEnabled = enabled
+        CloudRelayManager.shared.save(
+            projectId: self.cloudRelayProjectId,
+            apiKey: self.cloudRelayApiKey,
+            isEnabled: enabled
+        )
+    }
+    
+    func testAndSaveCloudRelay() {
+        guard !isTestingCloudRelay else { return }
+        
+        isTestingCloudRelay = true
+        cloudRelayTestStatusText = "Выполняется проверка соединения..."
+        cloudRelayTestSuccess = nil
+        
+        Task {
+            let result = await CloudRelayManager.shared.testConnection(
+                projectId: self.cloudRelayProjectId,
+                apiKey: self.cloudRelayApiKey
+            )
+            
+            await MainActor.run {
+                self.isTestingCloudRelay = false
+                self.cloudRelayTestSuccess = result.success
+                self.cloudRelayTestStatusText = result.message
+                
+                if result.success {
+                    // Сохраняем проверенные настройки
+                    CloudRelayManager.shared.save(
+                        projectId: self.cloudRelayProjectId,
+                        apiKey: self.cloudRelayApiKey,
+                        isEnabled: self.isCloudRelayEnabled
+                    )
+                }
+            }
+        }
     }
 }

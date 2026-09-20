@@ -84,5 +84,33 @@
 * **Статус компиляции:**
   - `./gradlew assembleDebug`: **BUILD SUCCESSFUL in 13s**, код выхода 0.
 
+---
 
-
+## 6. Реализация TASK-028 (Настраиваемый Cloud Relay BYOK, изоляция секретов и интерактивное руководство)
+* **Дата реализации:** 2026-09-20
+* **Ветка:** `feature/transfer-resilience-and-settings-redesign`
+* **Реализованные компоненты:**
+  1. **Полная изоляция секретов от Git:**
+     - В [`.gitignore`](file:///Users/test/LittleProjects/AirPaste/.gitignore) добавлены `local_secrets.json`, [`macOS/AirPaste/GoogleService-Info.plist`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/GoogleService-Info.plist) и [`Android/app/google-services.json`](file:///Users/test/LittleProjects/AirPaste/Android/app/google-services.json).
+     - Секретные файлы с реальными ключами сняты с отслеживания репозитория (`git rm --cached`).
+     - Созданы публичные шаблоны [`macOS/AirPaste/GoogleService-Info.plist.example`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/GoogleService-Info.plist.example) и [`Android/app/google-services.json.example`](file:///Users/test/LittleProjects/AirPaste/Android/app/google-services.json.example).
+  2. **Локальный сидинг ключей для разработчика:**
+     - Локальный конфигуратор [`local_secrets.json`](file:///Users/test/LittleProjects/AirPaste/local_secrets.json) автоматически инициализирует параметры в `UserDefaults` на macOS без необходимости ручного ввода.
+  3. **Настройки Cloud Relay в macOS ([`SettingsView.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/SettingsView.swift) и [`SettingsViewModel.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/SettingsViewModel.swift)):**
+     - Добавлена карточка «Облачный ретранслятор (Cloud Relay)» со строгим системным дизайном Apple HIG без эмодзи.
+     - Поля ввода `Project ID`, `API Key` (с маскированием SecureField) и тумблер включения/выключения.
+     - Кнопка «Протестировать и сохранить» с асинхронным запросом к Firestore REST API и индикатором статуса.
+     - Модальное окно [`CloudRelayGuideSheet`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/SettingsView.swift#L740) с пошаговым руководством по настройке проекта в Firebase Console и кнопкой копирования готовых правил Firestore Rules.
+  4. **Динамическая реконфигурация Firebase ([`FirebaseCloudRelay.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/FirebaseCloudRelay.swift) и [`WebRTCManager.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/WebRTCManager.swift)):**
+     - Безопасное удаление активного экземпляра через `currentApp.delete` перед повторной конфигурацией с новыми параметрами проекта.
+     - Реакция на изменение настроек через уведомления `CloudRelayConfigChanged`.
+  5. **Сквозная передача через QR-код сопряжения:**
+     - В [`PairingView.swift`](file:///Users/test/LittleProjects/AirPaste/macOS/AirPaste/PairingView.swift) параметры Cloud Relay добавляются в строку сопряжения.
+     - В [`MainActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/MainActivity.kt) реализован безопасный парсинг с конца массива, устойчивый к двоеточиям в имени устройства.
+  6. **Отказоустойчивость сокетов на Android ([`FirebaseCloudRelay.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/FirebaseCloudRelay.kt) и [`WebRTCSignalingClient.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/WebRTCSignalingClient.kt)):**
+     - Установлены таймауты `connectTimeout = 10000` и `readTimeout = 10000`.
+     - Все вызовы `disconnect()` защищены блоками `finally`.
+* **Результаты верификации QA:**
+  - macOS сборка: **BUILD SUCCEEDED**.
+  - Android сборка: **BUILD SUCCESSFUL**.
+  - Модульные тесты: **testDebugUnitTest SUCCESSFUL**.

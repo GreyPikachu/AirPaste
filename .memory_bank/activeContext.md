@@ -37,10 +37,11 @@
 
 2. **Выполненные задачи бэклога:**
    * **TASK-013 – TASK-022:** Полностью завершены и закоммичены.
+   * **TASK-028 (Настраиваемый Cloud Relay BYOK, изоляция секретов и интерактивное руководство):** Полностью завершено, протестировано и закоммичено. Секреты исключены из репозитория, добавлена валидация Firestore REST HTTP 200, нативный UI без эмодзи, динамический рестарт FirebaseApp на macOS, защита сокетов на Android.
 
 3. **Зафиксированные инициативы для будущих этапов:**
    * **Локализация:** Отдельное глубокое исследование для бесшовной сквозной локализации macOS/Android без поломок интерфейса.
    * **Эпик 9 (TASK-023):** Полная переработка интерфейса Android: исследование UI/UX MCP, современный дизайн (Jetpack Compose), анимации, чаты устройств, меню настроек и встроенный просмотрщик логов ([`023-android-modern-ui-redesign-and-mcp-research.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/023-android-modern-ui-redesign-and-mcp-research.md)).
    * **Эпик 3 (TASK-024):** Двунаправленная передача Mac -> Android с умным плавающим Hover Drop Window в Menu Bar, очередью отправки Outbox, устойчивостью к закрытию крышки/разрывам и сервером приема на Android ([`024-bidirectional-transfer-and-menubar-drop-target.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/024-bidirectional-transfer-and-menubar-drop-target.md)).
    * **Эпик 10 (TASK-025):** Автономная локальная активация прав на Android (On-Device Wireless ADB / Self-Pairing без ПК и Shizuku) с однократной персистентной фиксацией прав ([`025-on-device-wireless-adb-self-activation.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/025-on-device-wireless-adb-self-activation.md)).
-
+   * **Эпик 11 (TASK-027):** Бесшовная непрерывность контекста (AirPaste Handoff: YouTube, Web-браузеры, активные вкладки) без ручного шеринга с отображением карточки продолжения в строке меню macOS ([`027-airpaste-handoff-active-context-continuity.md`](file:///Users/test/LittleProjects/AirPaste/.memory_bank/tasks/027-airpaste-handoff-active-context-continuity.md)).

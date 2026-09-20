@@ -22,11 +22,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class WebRTCSignalingClient(
     private val sharedSecretKey: ByteArray,
-    private val context: android.content.Context
+    private val context: android.content.Context,
+    private val projectId: String,
+    private val apiKey: String = ""
 ) {
     companion object {
         private const val TAG = "WebRTCSignaling"
-        private const val PROJECT_ID = "airpaste-relay-1e99b"
         private const val CHUNK_SIZE = 16 * 1024 // 16 КБ — безопасный размер для SCTP
         private const val BUFFER_THRESHOLD = 512 * 1024L // 512 КБ — порог паузы отправки
         
@@ -370,14 +371,22 @@ class WebRTCSignalingClient(
                         put("timestamp", JSONObject().put("integerValue", System.currentTimeMillis().toString()))
                     })
                 }
-                val url = URL("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents/airpaste_signaling/${roomId}_${signalType}")
+                val baseUrl = "https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/airpaste_signaling/${roomId}_${signalType}"
+                val urlString = if (apiKey.isNotEmpty()) "$baseUrl?key=$apiKey" else baseUrl
+                val url = URL(urlString)
                 val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "PATCH"
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.doOutput = true
-                OutputStreamWriter(conn.outputStream).use { it.write(json.toString()) }
-                val code = conn.responseCode
-                Log.i(TAG, "Sent signal '$signalType': HTTP $code")
+                try {
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 10000
+                    conn.requestMethod = "PATCH"
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.doOutput = true
+                    OutputStreamWriter(conn.outputStream).use { it.write(json.toString()) }
+                    val code = conn.responseCode
+                    Log.i(TAG, "Sent signal '$signalType': HTTP $code")
+                } finally {
+                    conn.disconnect()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to send signal '$signalType'", e)
             }
@@ -386,9 +395,14 @@ class WebRTCSignalingClient(
 
     /** Чтение сигнального сообщения из Firestore REST */
     private fun fetchSignal(signalType: String, minTimestamp: Long = 0L): String? {
+        var conn: HttpURLConnection? = null
         return try {
-            val url = URL("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents/airpaste_signaling/${roomId}_${signalType}")
-            val conn = url.openConnection() as HttpURLConnection
+            val baseUrl = "https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/airpaste_signaling/${roomId}_${signalType}"
+            val urlString = if (apiKey.isNotEmpty()) "$baseUrl?key=$apiKey" else baseUrl
+            val url = URL(urlString)
+            conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
             conn.requestMethod = "GET"
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().readText()
@@ -407,6 +421,8 @@ class WebRTCSignalingClient(
             } else null
         } catch (e: Exception) {
             null
+        } finally {
+            conn?.disconnect()
         }
     }
 

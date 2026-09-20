@@ -1,5 +1,6 @@
 import Foundation
 import LiveKitWebRTC
+import FirebaseCore
 import FirebaseFirestore
 import CryptoKit
 import OSLog
@@ -20,8 +21,6 @@ import Combine
 class WebRTCManager: NSObject {
     static let shared = WebRTCManager()
     private let logger = Logger(subsystem: "com.gp.AirPaste", category: "WebRTCManager")
-    
-    private static let PROJECT_ID = "airpaste-relay-1e99b"
     
     @Published var isConnected: Bool = false
     
@@ -57,6 +56,11 @@ class WebRTCManager: NSObject {
     // MARK: - Setup
     
     func start(sharedKey: SymmetricKey) {
+        guard CloudRelayManager.shared.isEnabled, FirebaseApp.app() != nil else {
+            logger.info("WebRTCManager: Cloud Relay is disabled or Firebase not configured. Skipping cloud signaling.")
+            return
+        }
+        
         // Вычисляем roomId так же, как Android
         let keyData = sharedKey.withUnsafeBytes { Data(Array($0)) }
         let hash = SHA256.hash(data: keyData)

@@ -421,6 +421,91 @@ struct NetworkSettingsSection: View {
                 }
             }
             
+            // Cloud Relay Card (TASK-028)
+            SettingsCard(title: "Облачный ретранслятор (Cloud Relay)", icon: "cloud.fill", iconColor: .indigo) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.isCloudRelayEnabled },
+                        set: { viewModel.saveCloudRelayToggle(enabled: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Использовать Cloud Relay (Firebase)")
+                                .font(.body)
+                            Text("Резервная передача буфера обмена и файлов, когда устройства находятся в разных сетях.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .toggleStyle(SwitchToggleStyle())
+                    
+                    if viewModel.isCloudRelayEnabled {
+                        Divider()
+                        
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Идентификатор проекта (Project ID)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                TextField("например, my-airpaste-project", text: $viewModel.cloudRelayProjectId)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                                    .font(.system(size: 12, design: .monospaced))
+                            }
+                            
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("API-ключ Firebase (Web API Key)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                SecureField("AIzaSy...", text: $viewModel.cloudRelayApiKey)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                                    .font(.system(size: 12, design: .monospaced))
+                            }
+                            
+                            HStack(spacing: 10) {
+                                Button {
+                                    viewModel.testAndSaveCloudRelay()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if viewModel.isTestingCloudRelay {
+                                            ProgressView()
+                                                .scaleEffect(0.7)
+                                                .frame(width: 14, height: 14)
+                                        } else {
+                                            Image(systemName: "checkmark.circle")
+                                        }
+                                        Text("Протестировать и сохранить")
+                                    }
+                                }
+                                .disabled(viewModel.isTestingCloudRelay)
+                                
+                                Button {
+                                    viewModel.showCloudRelayGuide = true
+                                } label: {
+                                    Label("Инструкция по настройке", systemImage: "questionmark.circle")
+                                }
+                                
+                                Spacer()
+                            }
+                            .padding(.top, 2)
+                            
+                            if !viewModel.cloudRelayTestStatusText.isEmpty {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(viewModel.cloudRelayTestSuccess == true ? Color.green : (viewModel.cloudRelayTestSuccess == false ? Color.red : Color.secondary))
+                                        .frame(width: 7, height: 7)
+                                    Text(viewModel.cloudRelayTestStatusText)
+                                        .font(.caption)
+                                        .foregroundColor(viewModel.cloudRelayTestSuccess == true ? .green : (viewModel.cloudRelayTestSuccess == false ? .red : .secondary))
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $viewModel.showCloudRelayGuide) {
+                CloudRelayGuideSheet(isPresented: $viewModel.showCloudRelayGuide)
+            }
+            
             // Diagnostics & Logging Card (TASK-021)
             SettingsCard(title: "Диагностика и Логирование", icon: "doc.text.magnifyingglass", iconColor: .blue) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -621,5 +706,136 @@ struct SettingsCard<Content: View>: View {
                     lineWidth: 1
                 )
         )
+    }
+}
+
+// MARK: - Cloud Relay Guide Sheet (TASK-028)
+
+struct CloudRelayGuideSheet: View {
+    @Binding var isPresented: Bool
+    @State private var copiedRules = false
+    
+    private let firestoreRules = """
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /airpaste/{roomId} {
+      allow read, write: if true;
+    }
+  }
+}
+"""
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Label("Настройка собственного Cloud Relay (Firebase)", systemImage: "cloud.fill")
+                    .font(.headline)
+                Spacer()
+                Button("Закрыть") {
+                    isPresented = false
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            
+            Divider()
+            
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("AirPaste использует Google Cloud Firestore как резервный канал связи. Все передаваемые данные шифруются сквозным алгоритмом AES-256 (E2EE) на вашем устройстве перед отправкой в облако.")
+                        .font(.body)
+                        .foregroundColor(.secondary)
+                    
+                    GuideStepView(number: "1", title: "Создайте проект в Firebase") {
+                        Text("Перейдите на console.firebase.google.com и нажмите «Создать проект». Бесплатного тарифа Spark достаточно для неограниченного обмена буфером.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    
+                    GuideStepView(number: "2", title: "Создайте базу данных Firestore") {
+                        Text("В боковом меню выберите «Сборка» -> «Firestore Database» -> «Создать базу данных». Выберите удобный региональный сервер (например, europe-west).")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    
+                    GuideStepView(number: "3", title: "Настройте правила доступа (Rules)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Во вкладке «Правила» (Rules) вставьте следующий блок и нажмите «Опубликовать»:")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            
+                            Text(firestoreRules)
+                                .font(.system(size: 11, design: .monospaced))
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                                .cornerRadius(8)
+                            
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(firestoreRules, forType: .string)
+                                copiedRules = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                                    copiedRules = false
+                                }
+                            } label: {
+                                Label(copiedRules ? "Правила скопированы в буфер" : "Скопировать правила в буфер", systemImage: copiedRules ? "checkmark" : "doc.on.doc")
+                            }
+                        }
+                    }
+                    
+                    GuideStepView(number: "4", title: "Скопируйте Project ID и Web API Key") {
+                        Text("Перейдите в Настройки проекта (иконка шестеренки рядом со «Сводка проекта» -> «Общие»). Скопируйте «Идентификатор проекта» и «Ключ веб-API», затем вставьте их в поля настроек AirPaste и нажмите «Протестировать и сохранить».")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            
+            Divider()
+            
+            HStack {
+                Spacer()
+                Button("Понятно") {
+                    isPresented = false
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 500)
+    }
+}
+
+struct GuideStepView<Content: View>: View {
+    let number: String
+    let title: String
+    let content: Content
+    
+    init(number: String, title: String, @ViewBuilder content: () -> Content) {
+        self.number = number
+        self.title = title
+        self.content = content()
+    }
+    
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.15))
+                    .frame(width: 24, height: 24)
+                Text(number)
+                    .font(.caption.bold())
+                    .foregroundColor(.accentColor)
+            }
+            .padding(.top, 1)
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.headline)
+                content
+            }
+        }
     }
 }
