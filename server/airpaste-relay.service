@@ -1,0 +1,25 @@
+[Unit]
+Description=AirPaste E2EE Relay Daemon
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/airpaste-relay -port :8765 -token YOUR_SECRET_TOKEN
+Restart=always
+RestartSec=5s
+
+# Memory and Resource Safety (Zero-OOM Guarantee for 10-15 MB RAM)
+Environment="GOMEMLIMIT=15MiB"
+MemoryMax=25M
+TasksMax=100
+
+# Security Sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

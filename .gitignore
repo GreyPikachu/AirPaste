@@ -22,6 +22,8 @@ Android/.cxx/
 *.bak
 *.apk
 Android/backups/
+server/airpaste-relay-*
+server/airpaste-relay
 
 # AI & Agents
 .gemini/
