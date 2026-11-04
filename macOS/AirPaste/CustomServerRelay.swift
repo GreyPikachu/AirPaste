@@ -1,0 +1,325 @@
+import Foundation
+import CryptoKit
+import OSLog
+import Combine
+
+/// High-performance WebSocket client for AirPaste custom relay daemon (TASK-031).
+/// Connects to private Go relay server (e.g. ws://45.91.248.78:8765/ws).
+/// Handles presence events (peer online/offline) strictly without emojis and streams E2EE binary payloads.
+class CustomServerRelay: ObservableObject {
+    static let shared = CustomServerRelay()
+    private let logger = Logger(subsystem: "com.gp.AirPaste", category: "CustomServerRelay")
+    
+    // MARK: - Published State
+    @Published var isConnected: Bool = false
+    @Published var isPeerOnline: Bool = false
+    @Published var peerRole: String = "android"
+    @Published var lastPingLatencyMs: Int? = nil
+    
+    // MARK: - Private Properties
+    private var session: URLSession?
+    private var task: URLSessionWebSocketTask?
+    private var isRunning: Bool = false
+    private var roomId: String?
+    private var lastSharedSecret: SymmetricKey?
+    private var onDataReceived: ((UInt8, Data) -> Void)?
+    
+    private var reconnectAttempt: Int = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private let reconnectQueue = DispatchQueue(label: "com.gp.AirPaste.CustomServerRelay.reconnect")
+    
+    // Configuration Keys in UserDefaults
+    static let enabledKey = "custom_relay_enabled"
+    static let urlKey = "custom_relay_url"
+    static let tokenKey = "custom_relay_token"
+    
+    var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.enabledKey)
+    }
+    
+    var serverUrl: String {
+        let saved = UserDefaults.standard.string(forKey: Self.urlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return saved.isEmpty ? "ws://45.91.248.78:8765" : saved
+    }
+    
+    var authToken: String {
+        UserDefaults.standard.string(forKey: Self.tokenKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+    
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("CustomRelayConfigChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleConfigChanged()
+        }
+    }
+    
+    // MARK: - Lifecycle
+    
+    func start(sharedSecret: SymmetricKey, onDataReceived: @escaping (UInt8, Data) -> Void) {
+        self.lastSharedSecret = sharedSecret
+        self.onDataReceived = onDataReceived
+        
+        guard isEnabled else {
+            logger.info("CustomServerRelay is disabled in settings. Idle.")
+            stop()
+            return
+        }
+        
+        // Calculate roomId: SHA-256 of the shared key (first 32 hex chars, matching Go relay & Firebase)
+        let keyData = sharedSecret.withUnsafeBytes { Data(Array($0)) }
+        let hash = SHA256.hash(data: keyData)
+        self.roomId = hash.compactMap { String(format: "%02x", $0) }.joined().prefix(32).description
+        
+        self.isRunning = true
+        self.reconnectAttempt = 0
+        connect()
+    }
+    
+    func stop() {
+        isRunning = false
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+        
+        session?.finishTasksAndInvalidate()
+        session = nil
+        
+        DispatchQueue.main.async {
+            self.isConnected = false
+            self.isPeerOnline = false
+            self.lastPingLatencyMs = nil
+        }
+        
+        logger.info("CustomServerRelay stopped")
+    }
+    
+    func restartIfRunning() {
+        if let secret = lastSharedSecret, let callback = onDataReceived {
+            start(sharedSecret: secret, onDataReceived: callback)
+        }
+    }
+    
+    private func handleConfigChanged() {
+        logger.info("CustomServerRelay configuration changed. Re-evaluating connection...")
+        if isEnabled {
+            restartIfRunning()
+        } else {
+            stop()
+        }
+    }
+    
+    // MARK: - Connection
+    
+    private func connect() {
+        guard isRunning, let roomId = roomId else { return }
+        
+        // Cancel existing task/session
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        session?.finishTasksAndInvalidate()
+        
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 0
+        let newSession = URLSession(configuration: config)
+        self.session = newSession
+        
+        // Build URL
+        var baseStr = serverUrl
+        if !baseStr.hasPrefix("ws://") && !baseStr.hasPrefix("wss://") {
+            baseStr = "ws://" + baseStr
+        }
+        if baseStr.hasSuffix("/") {
+            baseStr = String(baseStr.dropLast())
+        }
+        
+        var queryItems = [
+            URLQueryItem(name: "room", value: roomId),
+            URLQueryItem(name: "role", value: "macos")
+        ]
+        if !authToken.isEmpty {
+            queryItems.append(URLQueryItem(name: "token", value: authToken))
+        }
+        
+        guard var components = URLComponents(string: baseStr + "/ws") else {
+            logger.error("Invalid custom relay URL: \(baseStr)")
+            scheduleReconnect()
+            return
+        }
+        components.queryItems = queryItems
+        
+        guard let url = components.url else {
+            logger.error("Failed to construct URL from components: \(components)")
+            scheduleReconnect()
+            return
+        }
+        
+        logger.info("Connecting to Custom Relay: \(url.host ?? ""):\(url.port ?? 0)...")
+        
+        let wsTask = newSession.webSocketTask(with: url)
+        wsTask.maximumMessageSize = 64 * 1024 * 1024 // 64 MB
+        self.task = wsTask
+        wsTask.resume()
+        
+        // Send initial ping to verify connection early
+        sendPing()
+        
+        // Start read loop
+        listen(for: wsTask)
+    }
+    
+    private func listen(for currentTask: URLSessionWebSocketTask) {
+        currentTask.receive { [weak self] result in
+            guard let self = self else { return }
+            
+            // Check if this task is still the active one
+            guard self.task === currentTask && self.isRunning else { return }
+            
+            switch result {
+            case .success(let message):
+                self.reconnectAttempt = 0
+                if !self.isConnected {
+                    DispatchQueue.main.async {
+                        self.isConnected = true
+                    }
+                }
+                
+                self.handleIncomingMessage(message)
+                // Continue listening
+                self.listen(for: currentTask)
+                
+            case .failure(let error):
+                self.logger.warning("Custom relay receive error: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self.isConnected = false
+                    self.isPeerOnline = false
+                }
+                self.scheduleReconnect()
+            }
+        }
+    }
+    
+    private func handleIncomingMessage(_ message: URLSessionWebSocketTask.Message) {
+        autoreleasepool {
+            switch message {
+            case .string(let text):
+                handleTextMessage(text)
+            case .data(let data):
+                handleBinaryMessage(data)
+            @unknown default:
+                break
+            }
+        }
+    }
+    
+    private func handleTextMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            logger.debug("Unknown or invalid text frame: \(text)")
+            return
+        }
+        
+        switch type {
+        case "init":
+            let role = json["role"] as? String ?? ""
+            let room = json["room"] as? String ?? ""
+            logger.info("Relay handshake established. Role: \(role), Room: \(room)")
+            DispatchQueue.main.async {
+                self.isConnected = true
+            }
+            
+        case "presence":
+            let peer = json["peer"] as? String ?? "android"
+            let status = json["status"] as? String ?? "offline"
+            let isOnline = (status == "online")
+            logger.info("Presence update: peer=\(peer), status=\(status)")
+            
+            DispatchQueue.main.async {
+                self.peerRole = peer
+                self.isPeerOnline = isOnline
+            }
+            
+        case "pong":
+            logger.debug("Received pong from relay")
+            
+        default:
+            logger.debug("Unhandled text message type: \(type)")
+        }
+    }
+    
+    private func handleBinaryMessage(_ data: Data) {
+        guard data.count >= 1 else { return }
+        let packetType = data[0]
+        let payload = data.subdata(in: 1..<data.count)
+        
+        logger.info("Received binary payload from relay: type=\(packetType), size=\(payload.count) bytes")
+        onDataReceived?(packetType, payload)
+    }
+    
+    // MARK: - Sending
+    
+    func sendData(type: UInt8, data: Data, completion: ((Bool) -> Void)? = nil) {
+        guard isConnected, let task = task else {
+            completion?(false)
+            return
+        }
+        
+        var packet = Data([type])
+        packet.append(data)
+        
+        task.send(.data(packet)) { [weak self] error in
+            if let error = error {
+                self?.logger.error("Failed to send binary packet over relay: \(error.localizedDescription)")
+                completion?(false)
+            } else {
+                completion?(true)
+            }
+        }
+    }
+    
+    func sendPing() {
+        guard let task = task else { return }
+        let start = DispatchTime.now()
+        task.sendPing { [weak self] error in
+            guard let self = self else { return }
+            if let error = error {
+                self.logger.debug("Ping failed: \(error.localizedDescription)")
+            } else {
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                let elapsedMs = Int(elapsedNs / 1_000_000)
+                DispatchQueue.main.async {
+                    self.isConnected = true
+                    self.lastPingLatencyMs = elapsedMs
+                }
+            }
+        }
+    }
+    
+    // MARK: - Reconnection
+    
+    private func scheduleReconnect() {
+        guard isRunning else { return }
+        
+        reconnectWorkItem?.cancel()
+        
+        reconnectAttempt += 1
+        // Exponential backoff with jitter: min(30s, 1s * 2^(attempt-1)) + jitter
+        let baseDelay = min(30.0, pow(2.0, Double(reconnectAttempt - 1)))
+        let jitter = Double.random(in: 0.1...0.5)
+        let delay = baseDelay + jitter
+        
+        logger.info("Scheduling reconnect attempt \(self.reconnectAttempt) in \(String(format: "%.1f", delay))s")
+        
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.connect()
+        }
+        self.reconnectWorkItem = workItem
+        reconnectQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+}

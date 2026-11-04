@@ -66,3 +66,8 @@
 
 "history_photo" = "Photo";
 "history_screenshot" = "Screenshot";
+
+"status_peer_online" = "Android online";
+"status_relay_waiting" = "Waiting for device";
+"status_relay_connected" = "Relay connected";
+"status_source_custom_relay" = "Custom Relay";

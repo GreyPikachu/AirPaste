@@ -66,3 +66,8 @@
 
 "history_photo" = "Фото";
 "history_screenshot" = "Скриншот";
+
+"status_peer_online" = "Android в сети";
+"status_relay_waiting" = "Ожидание устройства";
+"status_relay_connected" = "Сервер подключен";
+"status_source_custom_relay" = "Личный сервер";

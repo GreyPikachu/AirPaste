@@ -50,9 +50,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         
-        // Start Cloud Relay if we have a key
+        // Start Cloud Relay and Custom Server Relay if we have a key
         if let key = SecurityManager.shared.currentKey {
             cloudRelay.start(sharedSecret: key) { [weak self] type, data in
+                self?.handleRelayedData(type: type, data: data)
+            }
+            CustomServerRelay.shared.start(sharedSecret: key) { [weak self] type, data in
                 self?.handleRelayedData(type: type, data: data)
             }
             // Запускаем WebRTC-менеджер для P2P туннеля через интернет
@@ -85,6 +88,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isConnected in
                 self?.updateP2PStatusText(isConnected: isConnected)
+            }
+            .store(in: &cancellables)
+            
+        CustomServerRelay.shared.$isConnected
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusText()
+            }
+            .store(in: &cancellables)
+            
+        CustomServerRelay.shared.$isPeerOnline
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusText()
             }
             .store(in: &cancellables)
             
@@ -352,7 +369,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Статус подключения
         let statusItem = NSMenuItem()
-        let statusView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
+        let statusView = StatusMenuItemView(
+            currentStatus: currentStatus,
+            isP2PConnected: WebRTCManager.shared.isConnected,
+            isRelayConnected: CustomServerRelay.shared.isConnected,
+            isPeerOnline: CustomServerRelay.shared.isPeerOnline
+        )
         let hostingView = NSHostingView(rootView: statusView)
         hostingView.autoresizingMask = [.width]
         hostingView.frame = NSRect(x: 0, y: 0, width: 340, height: 32)
@@ -396,11 +418,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Обновляет только строку статуса — без перестройки меню
     func updateStatusText() {
-        statusHostingView?.rootView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: WebRTCManager.shared.isConnected)
+        statusHostingView?.rootView = StatusMenuItemView(
+            currentStatus: currentStatus,
+            isP2PConnected: WebRTCManager.shared.isConnected,
+            isRelayConnected: CustomServerRelay.shared.isConnected,
+            isPeerOnline: CustomServerRelay.shared.isPeerOnline
+        )
     }
     
     func updateP2PStatusText(isConnected: Bool) {
-        statusHostingView?.rootView = StatusMenuItemView(currentStatus: currentStatus, isP2PConnected: isConnected)
+        statusHostingView?.rootView = StatusMenuItemView(
+            currentStatus: currentStatus,
+            isP2PConnected: isConnected,
+            isRelayConnected: CustomServerRelay.shared.isConnected,
+            isPeerOnline: CustomServerRelay.shared.isPeerOnline
+        )
     }
     
     private func updateStatusItemAppearance() {
@@ -425,6 +457,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // (if we already had a key, they are already running)
         if !hasExistingKey, let key = SecurityManager.shared.currentKey {
             cloudRelay.start(sharedSecret: key) { [weak self] type, data in
+                self?.handleRelayedData(type: type, data: data)
+            }
+            CustomServerRelay.shared.start(sharedSecret: key) { [weak self] type, data in
                 self?.handleRelayedData(type: type, data: data)
             }
             WebRTCManager.shared.start(sharedKey: key)
@@ -548,17 +583,64 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 struct StatusMenuItemView: View {
     let currentStatus: String
     let isP2PConnected: Bool
+    var isRelayConnected: Bool = false
+    var isPeerOnline: Bool = false
+    
+    // Determine active badge label and state
+    private var transportBadge: (text: String, dotColor: Color) {
+        if isRelayConnected {
+            return ("RELAY", isPeerOnline ? .green : .orange)
+        } else if isP2PConnected {
+            return ("P2P", .green)
+        } else if currentStatus != "Waiting for connection..." && !currentStatus.isEmpty {
+            return ("LAN", .green)
+        } else {
+            return ("LAN", .secondary)
+        }
+    }
+    
+    private var statusIconName: String {
+        if isPeerOnline || isP2PConnected || (currentStatus != "Waiting for connection..." && !currentStatus.isEmpty) {
+            return "antenna.radiowaves.left.and.right"
+        } else if isRelayConnected {
+            return "bolt.horizontal.circle"
+        } else {
+            return "antenna.radiowaves.left.and.right.slash"
+        }
+    }
+    
+    private var statusIconColor: Color {
+        if isPeerOnline || isP2PConnected || (currentStatus != "Waiting for connection..." && !currentStatus.isEmpty) {
+            return .green
+        } else if isRelayConnected {
+            return .orange
+        } else {
+            return .secondary
+        }
+    }
+    
+    private var displayText: String {
+        if isRelayConnected {
+            if isPeerOnline {
+                return "status_peer_online".localized
+            } else {
+                return "status_relay_waiting".localized
+            }
+        } else if currentStatus == "Waiting for connection..." || currentStatus.isEmpty {
+            return "menu_status_waiting".localized
+        } else {
+            return "menu_status_connected".localized(with: currentStatus)
+        }
+    }
     
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: isP2PConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+            Image(systemName: statusIconName)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundColor(isP2PConnected ? .green : .secondary)
+                .foregroundColor(statusIconColor)
                 .frame(width: 14, alignment: .center)
 
-            Text(currentStatus == "Waiting for connection..." 
-                 ? "menu_status_waiting".localized 
-                 : "menu_status_connected".localized(with: currentStatus))
+            Text(displayText)
                 .font(.system(size: 12.5, weight: .medium))
                 .lineLimit(1)
             
@@ -566,9 +648,9 @@ struct StatusMenuItemView: View {
             
             HStack(spacing: 4) {
                 Circle()
-                    .fill(isP2PConnected ? Color.green : Color.orange)
+                    .fill(transportBadge.dotColor)
                     .frame(width: 6, height: 6)
-                Text(isP2PConnected ? "P2P" : "LAN")
+                Text(transportBadge.text)
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundColor(.secondary)
             }
