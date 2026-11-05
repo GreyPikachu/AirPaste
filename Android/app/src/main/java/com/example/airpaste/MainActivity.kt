@@ -314,6 +314,16 @@ fun SetupWizard() {
         // Pairing Card
         PairingCard(isPaired = isPaired, macName = macName, context = context)
 
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Custom Relay Settings Card
+        CustomRelayCard(context = context)
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Lossless Media Settings Card
+        LosslessMediaCard(context = context)
+
         Spacer(modifier = Modifier.height(24.dp))
 
         // Overall status
@@ -649,6 +659,195 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                         modifier = Modifier.padding(12.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun CustomRelayCard(context: Context) {
+    val prefs = remember { context.getSharedPreferences(CustomServerRelay.PREFS_NAME, Context.MODE_PRIVATE) }
+    var relayEnabled by remember { mutableStateOf(prefs.getBoolean(CustomServerRelay.KEY_CUSTOM_RELAY_ENABLED, false)) }
+    var relayUrl by remember { mutableStateOf(prefs.getString(CustomServerRelay.KEY_CUSTOM_RELAY_URL, CustomServerRelay.DEFAULT_SERVER_URL) ?: CustomServerRelay.DEFAULT_SERVER_URL) }
+    var relayToken by remember { mutableStateOf(prefs.getString(CustomServerRelay.KEY_CUSTOM_RELAY_TOKEN, "") ?: "") }
+
+    var isTesting by remember { mutableStateOf(false) }
+    var testResultText by remember { mutableStateOf<String?>(null) }
+    var testResultSuccess by remember { mutableStateOf<Boolean?>(null) }
+
+    fun notifyServiceRelayChanged() {
+        try {
+            val intent = Intent(context, SentinelService::class.java).apply {
+                action = "ACTION_RECONNECT_RELAY"
+            }
+            context.startService(intent)
+        } catch (e: Exception) {
+            android.util.Log.e("MainActivity", "Failed to send ACTION_RECONNECT_RELAY", e)
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Собственный сервер ретрансляции",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Пересылка буфера обмена и файлов через частный VPS-сервер",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = relayEnabled,
+                    onCheckedChange = { isChecked ->
+                        relayEnabled = isChecked
+                        prefs.edit().putBoolean(CustomServerRelay.KEY_CUSTOM_RELAY_ENABLED, isChecked).apply()
+                        notifyServiceRelayChanged()
+                    }
+                )
+            }
+
+            if (relayEnabled) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = relayUrl,
+                    onValueChange = { newUrl ->
+                        relayUrl = newUrl
+                        prefs.edit().putString(CustomServerRelay.KEY_CUSTOM_RELAY_URL, newUrl).apply()
+                        testResultText = null
+                        testResultSuccess = null
+                        notifyServiceRelayChanged()
+                    },
+                    label = { Text("Адрес сервера WebSocket (URL)") },
+                    placeholder = { Text(CustomServerRelay.DEFAULT_SERVER_URL) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = relayToken,
+                    onValueChange = { newToken ->
+                        relayToken = newToken
+                        prefs.edit().putString(CustomServerRelay.KEY_CUSTOM_RELAY_TOKEN, newToken).apply()
+                        testResultText = null
+                        testResultSuccess = null
+                        notifyServiceRelayChanged()
+                    },
+                    label = { Text("Секретный токен (опционально)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (!isTesting) {
+                                isTesting = true
+                                testResultText = "Проверка соединения..."
+                                testResultSuccess = null
+                                CustomServerRelay.testConnection(relayUrl, relayToken) { success, latencyMs, message ->
+                                    isTesting = false
+                                    testResultSuccess = success
+                                    testResultText = if (success && latencyMs != null) {
+                                        "Подключение успешно (задержка: $latencyMs мс)"
+                                    } else {
+                                        message
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !isTesting,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        if (isTesting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text(if (isTesting) "Проверка..." else "Проверить соединение", fontSize = 13.sp)
+                    }
+                }
+
+                if (testResultText != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = testResultText!!,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = when (testResultSuccess) {
+                            true -> Color(0xFF4CAF50)
+                            false -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LosslessMediaCard(context: Context) {
+    val prefs = remember { context.getSharedPreferences(CustomServerRelay.PREFS_NAME, Context.MODE_PRIVATE) }
+    var losslessEnabled by remember {
+        mutableStateOf(prefs.getBoolean(CustomServerRelay.KEY_LOSSLESS_MEDIA_ENABLED, false))
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Оригинальное качество фото",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Передача фото и скриншотов без сжатия через Wi-Fi и личный релей (для Firebase действует ограничение 1 МБ)",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = losslessEnabled,
+                    onCheckedChange = { isChecked ->
+                        losslessEnabled = isChecked
+                        prefs.edit().putBoolean(CustomServerRelay.KEY_LOSSLESS_MEDIA_ENABLED, isChecked).apply()
+                    }
+                )
             }
         }
     }

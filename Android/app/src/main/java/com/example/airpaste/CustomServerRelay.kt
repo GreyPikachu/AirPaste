@@ -366,9 +366,9 @@ class CustomServerRelay(
             return
         }
 
-        // Check OkHttp internal backpressure buffer (prevent OOM)
+        // Check OkHttp internal backpressure buffer (prevent OOM, allow up to 32MB for raw lossless photos)
         val currentQueue = currentWs.queueSize()
-        if (currentQueue > 2 * 1024 * 1024) {
+        if (currentQueue > 32 * 1024 * 1024) {
             Log.w(TAG, "WebSocket queue is congested ($currentQueue bytes). Dropping send.")
             onResult(false)
             return

@@ -472,16 +472,53 @@ class SentinelService : Service() {
     private fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean, onComplete: ((Boolean) -> Unit)? = null) {
         val (host, port) = getTargetHostAndPort()
         val type = if (isScreenshot) NetworkClient.TYPE_SCREENSHOT else NetworkClient.TYPE_IMAGE
-        if (host != null && port != null) {
-            // Try compressed path first
+        val isLossless = customServerRelay?.isLosslessMediaEnabled
+            ?: getSharedPreferences(CustomServerRelay.PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(CustomServerRelay.KEY_LOSSLESS_MEDIA_ENABLED, false)
+
+        val hasLocal = host != null && port != null
+        val custom = customServerRelay
+        val hasCustom = custom != null && custom.isAvailable
+
+        if (isLossless && (hasLocal || hasCustom)) {
+            Log.i(TAG, "Lossless photo mode active. Loading uncompressed media from $uri")
+            val rawBytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to read raw media bytes for lossless transfer", e)
+                null
+            }
+
+            if (rawBytes != null && rawBytes.size <= 50 * 1024 * 1024) {
+                Log.i(TAG, "Raw media loaded: ${rawBytes.size / 1024}KB (uncompressed)")
+                if (hasLocal) {
+                    networkClient.sendData(host!!, port!!, type, rawBytes) { success ->
+                        if (!success) {
+                            Log.w(TAG, "Local TCP send failed for lossless media, falling back to relay...")
+                            dispatchMediaFallback(type, rawBytes, uri, onComplete)
+                        } else {
+                            onComplete?.invoke(success)
+                        }
+                    }
+                } else {
+                    dispatchMediaFallback(type, rawBytes, uri, onComplete)
+                }
+                return
+            } else if (rawBytes != null) {
+                Log.w(TAG, "Raw media exceeds 50MB limit (${rawBytes.size} bytes). Falling back to compression.")
+            }
+        }
+
+        // Standard path: WebP compression
+        if (hasLocal) {
             val compressed = imageCompressor.compress(contentResolver, uri)
             if (compressed != null) {
                 Log.i(TAG, "Sending compressed image: ${compressed.compressedSize / 1024}KB " +
                         "(${compressed.width}x${compressed.height}), " +
                         "compressed in ${compressed.compressionTimeMs}ms")
-                networkClient.sendData(host, port, type, compressed.bytes) { success ->
+                networkClient.sendData(host!!, port!!, type, compressed.bytes) { success ->
                     if (!success) {
-                        dispatchMediaFallback(type, compressed.bytes, onComplete)
+                        dispatchMediaFallback(type, compressed.bytes, uri, onComplete)
                     } else {
                         onComplete?.invoke(success)
                     }
@@ -493,7 +530,7 @@ class SentinelService : Service() {
                     val inputStream = contentResolver.openInputStream(uri)
                     if (inputStream != null) {
                         val size = inputStream.available().toLong()
-                        networkClient.sendStream(host, port, type, size, inputStream) {
+                        networkClient.sendStream(host!!, port!!, type, size, inputStream) {
                             onComplete?.invoke(it)
                         }
                     } else {
@@ -507,7 +544,7 @@ class SentinelService : Service() {
         } else {
             val compressed = imageCompressor.compress(contentResolver, uri)
             if (compressed != null) {
-                dispatchMediaFallback(type, compressed.bytes, onComplete)
+                dispatchMediaFallback(type, compressed.bytes, uri, onComplete)
             } else {
                 Log.e(TAG, "Cannot send raw stream over Cloud/Relay without compression")
                 onComplete?.invoke(false)
@@ -515,34 +552,56 @@ class SentinelService : Service() {
         }
     }
 
-    private fun dispatchMediaFallback(type: Byte, bytes: ByteArray, onComplete: ((Boolean) -> Unit)?) {
+    private fun dispatchMediaFallback(
+        type: Byte,
+        bytes: ByteArray,
+        uri: android.net.Uri? = null,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
         val custom = customServerRelay
         if (custom != null && custom.isAvailable) {
-            Log.i(TAG, "Sending media via Custom Server Relay...")
+            Log.i(TAG, "Sending media via Custom Server Relay (${bytes.size / 1024}KB)...")
             custom.send(type, bytes) { relaySuccess ->
                 if (relaySuccess) {
                     Log.i(TAG, "Media sent via Custom Server Relay")
                     onComplete?.invoke(true)
                 } else if (cloudRelay.isAvailable) {
                     Log.w(TAG, "Custom Relay failed, falling back to Firebase Cloud Relay...")
-                    cloudRelay.send(type, bytes) { fbSuccess ->
-                        if (fbSuccess) Log.i(TAG, "Media sent via Firebase Cloud Relay")
-                        else Log.e(TAG, "Firebase Cloud Relay failed to send media")
-                        onComplete?.invoke(fbSuccess)
-                    }
+                    sendFirebaseWithSafetyCompression(type, bytes, uri, onComplete)
                 } else {
                     onComplete?.invoke(false)
                 }
             }
         } else if (cloudRelay.isAvailable) {
             Log.i(TAG, "No Custom Relay available, using Firebase Cloud Relay for media")
-            cloudRelay.send(type, bytes) { success ->
-                if (success) Log.i(TAG, "Media sent via Firebase Cloud Relay")
-                else Log.e(TAG, "Firebase Cloud Relay failed to send media")
-                onComplete?.invoke(success)
-            }
+            sendFirebaseWithSafetyCompression(type, bytes, uri, onComplete)
         } else {
             Log.w(TAG, "No local receiver, Custom Relay, or Cloud Relay available for media")
+            onComplete?.invoke(false)
+        }
+    }
+
+    private fun sendFirebaseWithSafetyCompression(
+        type: Byte,
+        bytes: ByteArray,
+        uri: android.net.Uri?,
+        onComplete: ((Boolean) -> Unit)?
+    ) {
+        val payloadToSend = if (bytes.size > 900_000 && uri != null) {
+            Log.i(TAG, "Payload size (${bytes.size} bytes) exceeds Cloud Relay 1MB limit. Compressing to WebP for fallback...")
+            imageCompressor.compress(contentResolver, uri)?.bytes
+        } else {
+            bytes
+        }
+
+        if (payloadToSend != null && payloadToSend.size <= 1_000_000) {
+            cloudRelay.send(type, payloadToSend) { fbSuccess ->
+                if (fbSuccess) Log.i(TAG, "Media sent via Firebase Cloud Relay")
+                else Log.e(TAG, "Firebase Cloud Relay failed to send media")
+                onComplete?.invoke(fbSuccess)
+            }
+        } else {
+            Log.e(TAG, "Media payload too large for Cloud Relay (>1MB) and compression failed")
             onComplete?.invoke(false)
         }
     }
@@ -655,6 +714,11 @@ class SentinelService : Service() {
                 webRtcClient?.connect()
                 Log.i(TAG, "WebRTC client restarted with new key after pairing")
             }
+            customServerRelay?.reconnect()
+        }
+        
+        if (intent?.action == "ACTION_RECONNECT_RELAY") {
+            Log.i(TAG, "ACTION_RECONNECT_RELAY received: reloading prefs and reconnecting CustomServerRelay...")
             customServerRelay?.reconnect()
         }
         
