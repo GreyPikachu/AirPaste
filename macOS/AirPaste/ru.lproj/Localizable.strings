@@ -71,3 +71,15 @@
 "status_relay_waiting" = "Ожидание устройства";
 "status_relay_connected" = "Сервер подключен";
 "status_source_custom_relay" = "Личный сервер";
+
+"settings_custom_relay_title" = "Собственный сервер ретрансляции";
+"settings_custom_relay_toggle" = "Использовать собственный сервер";
+"settings_custom_relay_desc" = "Маршрутизация трафика и передача оригиналов медиафайлов через частный сервер (обход лимита 1 МБ Firebase).";
+"settings_custom_relay_url" = "Адрес сервера (WebSocket URL)";
+"settings_custom_relay_token" = "Токен авторизации (Secret Token)";
+"settings_custom_relay_test" = "Проверить соединение";
+"settings_custom_relay_save" = "Сохранить";
+"settings_lossless_title" = "Качество передаваемых фото";
+"settings_lossless_toggle" = "Оригинальное качество (без сжатия)";
+"settings_lossless_desc" = "Отправка фото в исходном разрешении без предварительного WebP-сжатия (15–50 МБ).";
+"settings_lossless_note" = "Передача без сжатия доступна по локальной сети или через собственный сервер ретрансляции. При передаче через базовый Firebase Cloud Relay действует ограничение 1 МБ.";

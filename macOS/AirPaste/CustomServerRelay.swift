@@ -32,6 +32,7 @@ class CustomServerRelay: ObservableObject {
     static let enabledKey = "custom_relay_enabled"
     static let urlKey = "custom_relay_url"
     static let tokenKey = "custom_relay_token"
+    static let losslessMediaKey = "lossless_media_enabled"
     
     var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: Self.enabledKey)
@@ -44,6 +45,21 @@ class CustomServerRelay: ObservableObject {
     
     var authToken: String {
         UserDefaults.standard.string(forKey: Self.tokenKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+    
+    var isLosslessMediaEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.losslessMediaKey)
+    }
+    
+    func saveConfig(enabled: Bool, url: String, token: String) {
+        let trimmedUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+        UserDefaults.standard.set(trimmedUrl, forKey: Self.urlKey)
+        UserDefaults.standard.set(trimmedToken, forKey: Self.tokenKey)
+        
+        NotificationCenter.default.post(name: Notification.Name("CustomRelayConfigChanged"), object: nil)
     }
     
     private init() {
@@ -321,5 +337,102 @@ class CustomServerRelay: ObservableObject {
         }
         self.reconnectWorkItem = workItem
         reconnectQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+    
+    // MARK: - Connection Probe & Diagnostics (TASK-033)
+    
+    /// Tests connection to a custom relay server without interrupting active runtime sessions.
+    /// Opens an ephemeral WebSocket probe task to the target URL, verifies handshake and ping RTT.
+    static func testConnection(urlStr: String, token: String) async -> (success: Bool, latencyMs: Int?, message: String) {
+        let trimmedUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedUrl.isEmpty {
+            return (false, nil, "Укажите адрес сервера ретрансляции")
+        }
+        
+        var baseStr = trimmedUrl
+        if !baseStr.hasPrefix("ws://") && !baseStr.hasPrefix("wss://") {
+            baseStr = "ws://" + baseStr
+        }
+        if baseStr.hasSuffix("/") {
+            baseStr = String(baseStr.dropLast())
+        }
+        
+        var queryItems = [
+            URLQueryItem(name: "room", value: "__probe__"),
+            URLQueryItem(name: "role", value: "macos")
+        ]
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedToken.isEmpty {
+            queryItems.append(URLQueryItem(name: "token", value: trimmedToken))
+        }
+        
+        guard var components = URLComponents(string: baseStr + "/ws") else {
+            return (false, nil, "Некорректный формат адреса сервера")
+        }
+        components.queryItems = queryItems
+        
+        guard let url = components.url else {
+            return (false, nil, "Не удалось сформировать адрес подключения")
+        }
+        
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6.0
+        config.timeoutIntervalForResource = 6.0
+        let probeSession = URLSession(configuration: config)
+        let probeTask = probeSession.webSocketTask(with: url)
+        probeTask.resume()
+        
+        let start = DispatchTime.now()
+        
+        final class SafeContinuationBox<T>: @unchecked Sendable {
+            private var cont: CheckedContinuation<T, Never>?
+            private let lock = NSLock()
+            
+            init(_ cont: CheckedContinuation<T, Never>) {
+                self.cont = cont
+            }
+            
+            func resume(returning val: T) {
+                lock.lock()
+                defer { lock.unlock() }
+                if let c = cont {
+                    cont = nil
+                    c.resume(returning: val)
+                }
+            }
+        }
+        
+        return await withCheckedContinuation { continuation in
+            let safeBox = SafeContinuationBox(continuation)
+            
+            // Watchdog: prevent indefinite hanging if server doesn't respond
+            DispatchQueue.global().asyncAfter(deadline: .now() + 7.0) {
+                probeTask.cancel(with: .normalClosure, reason: nil)
+                probeSession.finishTasksAndInvalidate()
+                safeBox.resume(returning: (false, nil, "Таймаут подключения: сервер не ответил за 7 секунд"))
+            }
+            
+            probeTask.receive { result in
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                let latencyMs = max(1, Int(elapsedNs / 1_000_000))
+                
+                probeTask.cancel(with: .normalClosure, reason: nil)
+                probeSession.finishTasksAndInvalidate()
+                
+                switch result {
+                case .success:
+                    safeBox.resume(returning: (true, latencyMs, "Подключение успешно! Задержка: \(latencyMs) мс"))
+                case .failure(let error):
+                    let nsError = error as NSError
+                    if nsError.domain == NSPOSIXErrorDomain && nsError.code == 61 {
+                        safeBox.resume(returning: (false, nil, "Соединение отклонено (порт закрыт или сервер выключен)"))
+                    } else if (nsError.domain == NSURLErrorDomain && nsError.code == -1011) || error.localizedDescription.contains("401") {
+                        safeBox.resume(returning: (false, nil, "Ошибка 401: Неверный токен авторизации"))
+                    } else {
+                        safeBox.resume(returning: (false, nil, "Ошибка подключения: \(error.localizedDescription)"))
+                    }
+                }
+            }
+        }
     }
 }

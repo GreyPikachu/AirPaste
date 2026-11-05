@@ -60,6 +60,15 @@ class SettingsViewModel: ObservableObject {
     @Published var cloudRelayTestSuccess: Bool? = nil
     @Published var showCloudRelayGuide: Bool = false
     
+    // Custom Relay & Lossless Media (TASK-033)
+    @Published var isCustomRelayEnabled: Bool
+    @Published var customRelayUrl: String
+    @Published var customRelayToken: String
+    @Published var isTestingCustomRelay: Bool = false
+    @Published var customRelayTestStatusText: String = ""
+    @Published var customRelayTestSuccess: Bool? = nil
+    @Published var isLosslessMediaEnabled: Bool
+    
     // Alert flags
     @Published var showResetConfirm: Bool = false
     @Published var showClearHistoryConfirm: Bool = false
@@ -84,6 +93,12 @@ class SettingsViewModel: ObservableObject {
         self.isCloudRelayEnabled = relay.isEnabled
         self.cloudRelayProjectId = relay.projectId
         self.cloudRelayApiKey = relay.apiKey
+        
+        self.isCustomRelayEnabled = UserDefaults.standard.bool(forKey: CustomServerRelay.enabledKey)
+        let savedCustomUrl = UserDefaults.standard.string(forKey: CustomServerRelay.urlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.customRelayUrl = savedCustomUrl.isEmpty ? "ws://45.91.248.78:8765" : savedCustomUrl
+        self.customRelayToken = UserDefaults.standard.string(forKey: CustomServerRelay.tokenKey) ?? ""
+        self.isLosslessMediaEnabled = UserDefaults.standard.bool(forKey: CustomServerRelay.losslessMediaKey)
         
         refreshNetworkInfo()
         validateDirectoryAccess()
@@ -171,6 +186,19 @@ class SettingsViewModel: ObservableObject {
         HistoryManager.shared.limit = 50
         self.isDebugLogging = false
         
+        self.isCustomRelayEnabled = false
+        self.customRelayUrl = "ws://45.91.248.78:8765"
+        self.customRelayToken = ""
+        self.isLosslessMediaEnabled = false
+        
+        UserDefaults.standard.set(false, forKey: CustomServerRelay.enabledKey)
+        UserDefaults.standard.set("ws://45.91.248.78:8765", forKey: CustomServerRelay.urlKey)
+        UserDefaults.standard.set("", forKey: CustomServerRelay.tokenKey)
+        UserDefaults.standard.set(false, forKey: CustomServerRelay.losslessMediaKey)
+        
+        NotificationCenter.default.post(name: Notification.Name("CustomRelayConfigChanged"), object: nil)
+        NotificationCenter.default.post(name: Notification.Name("LosslessMediaConfigChanged"), object: nil)
+        
         validateDirectoryAccess()
         refreshLogStatus()
     }
@@ -245,5 +273,65 @@ class SettingsViewModel: ObservableObject {
                 }
             }
         }
+    }
+    
+    // MARK: - Custom Server Relay (TASK-033)
+    
+    func saveCustomRelayToggle(enabled: Bool) {
+        self.isCustomRelayEnabled = enabled
+        CustomServerRelay.shared.saveConfig(
+            enabled: enabled,
+            url: self.customRelayUrl,
+            token: self.customRelayToken
+        )
+    }
+    
+    func saveCustomRelayFields() {
+        CustomServerRelay.shared.saveConfig(
+            enabled: self.isCustomRelayEnabled,
+            url: self.customRelayUrl,
+            token: self.customRelayToken
+        )
+    }
+    
+    func testAndSaveCustomRelay() {
+        guard !isTestingCustomRelay else { return }
+        
+        isTestingCustomRelay = true
+        customRelayTestStatusText = "Проверка соединения с сервером..."
+        customRelayTestSuccess = nil
+        
+        let url = self.customRelayUrl
+        let token = self.customRelayToken
+        
+        Task {
+            let result = await CustomServerRelay.testConnection(
+                urlStr: url,
+                token: token
+            )
+            
+            await MainActor.run {
+                self.isTestingCustomRelay = false
+                self.customRelayTestSuccess = result.success
+                self.customRelayTestStatusText = result.message
+                
+                if result.success {
+                    // Сохраняем проверенные настройки
+                    CustomServerRelay.shared.saveConfig(
+                        enabled: self.isCustomRelayEnabled,
+                        url: self.customRelayUrl,
+                        token: self.customRelayToken
+                    )
+                }
+            }
+        }
+    }
+    
+    // MARK: - Lossless Media (TASK-033)
+    
+    func saveLosslessMediaToggle(enabled: Bool) {
+        self.isLosslessMediaEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: CustomServerRelay.losslessMediaKey)
+        NotificationCenter.default.post(name: Notification.Name("LosslessMediaConfigChanged"), object: nil)
     }
 }

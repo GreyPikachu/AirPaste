@@ -172,6 +172,38 @@ struct GeneralSettingsSection: View {
                 .frame(maxWidth: .infinity)
             }
             
+            // Lossless Media Card (TASK-033)
+            SettingsCard(title: "Качество передаваемых фото", icon: "photo.stack.fill", iconColor: .teal) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Оригинальное качество (без сжатия)")
+                                .font(.body)
+                            Text("Отправка фото в исходном разрешении без предварительного WebP-сжатия (15–50 МБ).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.isLosslessMediaEnabled },
+                            set: { viewModel.saveLosslessMediaToggle(enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle())
+                    }
+                    
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Text("Передача без сжатия доступна по локальной сети или через собственный сервер ретрансляции. При передаче через базовый Firebase Cloud Relay действует ограничение 1 МБ.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            
             // Reset to defaults (Heuristic #3)
             HStack {
                 Spacer()
@@ -418,6 +450,95 @@ struct NetworkSettingsSection: View {
                     NetworkRow(label: "Служба Bonjour (mDNS)", value: "_airpaste._tcp (Активна)")
                     Divider()
                     NetworkRow(label: "Шифрование канала", value: "AES-GCM-256 (E2EE)")
+                }
+            }
+            
+            // Custom Server Relay Card (TASK-033)
+            SettingsCard(title: "Собственный сервер ретрансляции", icon: "server.rack", iconColor: .blue) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Использовать собственный сервер")
+                                .font(.body)
+                            Text("Маршрутизация трафика и передача оригиналов медиафайлов через частный сервер (обход лимита 1 МБ Firebase).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.isCustomRelayEnabled },
+                            set: { viewModel.saveCustomRelayToggle(enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(SwitchToggleStyle())
+                    }
+                    
+                    if viewModel.isCustomRelayEnabled {
+                        Divider()
+                        
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Адрес сервера (WebSocket URL)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                TextField("ws://45.91.248.78:8765", text: $viewModel.customRelayUrl)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .onSubmit {
+                                        viewModel.saveCustomRelayFields()
+                                    }
+                            }
+                            
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Токен авторизации (Secret Token)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                SecureField("Секретный ключ сервера (опционально)", text: $viewModel.customRelayToken)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .onSubmit {
+                                        viewModel.saveCustomRelayFields()
+                                    }
+                            }
+                            
+                            HStack(spacing: 10) {
+                                Button {
+                                    viewModel.testAndSaveCustomRelay()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if viewModel.isTestingCustomRelay {
+                                            ProgressView()
+                                                .scaleEffect(0.7)
+                                                .frame(width: 14, height: 14)
+                                        } else {
+                                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                        }
+                                        Text("Проверить соединение")
+                                    }
+                                }
+                                .disabled(viewModel.isTestingCustomRelay)
+                                
+                                Button("Сохранить") {
+                                    viewModel.saveCustomRelayFields()
+                                }
+                                
+                                Spacer()
+                            }
+                            .padding(.top, 2)
+                            
+                            if !viewModel.customRelayTestStatusText.isEmpty {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(viewModel.customRelayTestSuccess == true ? Color.green : (viewModel.customRelayTestSuccess == false ? Color.red : Color.secondary))
+                                        .frame(width: 7, height: 7)
+                                    Text(viewModel.customRelayTestStatusText)
+                                        .font(.caption)
+                                        .foregroundColor(viewModel.customRelayTestSuccess == true ? .green : (viewModel.customRelayTestSuccess == false ? .red : .secondary))
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                    }
                 }
             }
             

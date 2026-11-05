@@ -71,3 +71,15 @@
 "status_relay_waiting" = "Waiting for device";
 "status_relay_connected" = "Relay connected";
 "status_source_custom_relay" = "Custom Relay";
+
+"settings_custom_relay_title" = "Custom Relay Server";
+"settings_custom_relay_toggle" = "Use Custom Relay Server";
+"settings_custom_relay_desc" = "Route clipboard and uncompressed media through your private VPS daemon (bypasses Firebase 1 MB limit).";
+"settings_custom_relay_url" = "Server Address (WebSocket URL)";
+"settings_custom_relay_token" = "Authorization Token (Secret Token)";
+"settings_custom_relay_test" = "Test Connection";
+"settings_custom_relay_save" = "Save";
+"settings_lossless_title" = "Photo Transfer Quality";
+"settings_lossless_toggle" = "Original Quality (Lossless)";
+"settings_lossless_desc" = "Send photos in original resolution without WebP compression (15–50 MB).";
+"settings_lossless_note" = "Lossless transfer is available over LAN or custom relay. When using Firebase Cloud Relay, payload size is strictly capped at 1 MB.";
