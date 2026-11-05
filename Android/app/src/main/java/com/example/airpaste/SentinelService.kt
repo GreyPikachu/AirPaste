@@ -38,6 +38,7 @@ class SentinelService : Service() {
     private val networkClient = NetworkClient()
     private val imageCompressor = ImageCompressor()
     private lateinit var cloudRelay: DataRelay
+    private var customServerRelay: CustomServerRelay? = null
     private lateinit var cryptoManager: CryptoManager
     private var webRtcClient: WebRTCSignalingClient? = null
     
@@ -106,6 +107,13 @@ class SentinelService : Service() {
         } else {
             cloudRelay = CloudRelayStub()
         }
+
+        // Initialize and start Custom Server Relay (TASK-034)
+        customServerRelay = CustomServerRelay(this, cryptoManager).also { relay ->
+            relay.start { type, payload ->
+                handleRelayedData(type, payload)
+            }
+        }
         createNotificationChannel()
         acquireMulticastLock()
         setupMediaMonitoring()
@@ -144,10 +152,11 @@ class SentinelService : Service() {
         
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                Log.i(TAG, ">>> NETWORK AVAILABLE: WiFi connected. Restarting mDNS discovery...")
+                Log.i(TAG, ">>> NETWORK AVAILABLE: WiFi connected. Restarting mDNS discovery and Custom Relay...")
                 // Clear old discovered target since network changed
                 discoveredHost = null
                 discoveredPort = null
+                customServerRelay?.reconnect()
                 // Delay slightly to let the network settle
                 handler.postDelayed({
                     setupNsd()
@@ -241,22 +250,38 @@ class SentinelService : Service() {
         if (host != null && port != null) {
             Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
             networkClient.sendData(host, port, NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (!success && cloudRelay.isAvailable) {
-                    Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
-                    cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { relaySuccess ->
-                        if (relaySuccess) Log.i(TAG, "Text sent via Cloud Relay")
-                        else Log.e(TAG, "Cloud Relay failed to send text")
+                if (!success) {
+                    dispatchTextFallback(dataBytes)
+                }
+            }
+        } else {
+            dispatchTextFallback(dataBytes)
+        }
+    }
+
+    private fun dispatchTextFallback(dataBytes: ByteArray) {
+        val custom = customServerRelay
+        if (custom != null && custom.isAvailable) {
+            Log.i(TAG, "Sending text via Custom Server Relay...")
+            custom.send(NetworkClient.TYPE_TEXT, dataBytes) { relaySuccess ->
+                if (relaySuccess) {
+                    Log.i(TAG, "Text sent via Custom Server Relay")
+                } else if (cloudRelay.isAvailable) {
+                    Log.w(TAG, "Custom Relay failed, falling back to Firebase Cloud Relay...")
+                    cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { fbSuccess ->
+                        if (fbSuccess) Log.i(TAG, "Text sent via Firebase Cloud Relay")
+                        else Log.e(TAG, "Firebase Cloud Relay failed to send text")
                     }
                 }
             }
         } else if (cloudRelay.isAvailable) {
-            Log.i(TAG, "No local receiver, using Cloud Relay for text")
+            Log.i(TAG, "No Custom Relay available, using Firebase Cloud Relay for text")
             cloudRelay.send(NetworkClient.TYPE_TEXT, dataBytes) { success ->
-                if (success) Log.i(TAG, "Text sent via Cloud Relay")
-                else Log.e(TAG, "Cloud Relay failed to send text")
+                if (success) Log.i(TAG, "Text sent via Firebase Cloud Relay")
+                else Log.e(TAG, "Firebase Cloud Relay failed to send text")
             }
         } else {
-            Log.w(TAG, "Cannot send text: No receiver discovered (host=$host port=$port) and Cloud Relay unavailable")
+            Log.w(TAG, "Cannot send text: No receiver discovered, Custom Relay and Cloud Relay unavailable")
         }
     }
 
@@ -455,13 +480,8 @@ class SentinelService : Service() {
                         "(${compressed.width}x${compressed.height}), " +
                         "compressed in ${compressed.compressionTimeMs}ms")
                 networkClient.sendData(host, port, type, compressed.bytes) { success ->
-                    if (!success && cloudRelay.isAvailable) {
-                        Log.w(TAG, "Local send failed, falling back to Cloud Relay...")
-                        cloudRelay.send(type, compressed.bytes) { relaySuccess ->
-                            if (relaySuccess) Log.i(TAG, "Image sent via Cloud Relay")
-                            else Log.e(TAG, "Cloud Relay failed to send image")
-                            onComplete?.invoke(relaySuccess)
-                        }
+                    if (!success) {
+                        dispatchMediaFallback(type, compressed.bytes, onComplete)
                     } else {
                         onComplete?.invoke(success)
                     }
@@ -484,21 +504,45 @@ class SentinelService : Service() {
                     onComplete?.invoke(false)
                 }
             }
-        } else if (cloudRelay.isAvailable) {
-            Log.i(TAG, "No local receiver, using Cloud Relay for media")
+        } else {
             val compressed = imageCompressor.compress(contentResolver, uri)
             if (compressed != null) {
-                cloudRelay.send(type, compressed.bytes) { success ->
-                    if (success) Log.i(TAG, "Media sent via Cloud Relay")
-                    else Log.e(TAG, "Cloud Relay failed to send media")
-                    onComplete?.invoke(success)
-                }
+                dispatchMediaFallback(type, compressed.bytes, onComplete)
             } else {
-                Log.e(TAG, "Cannot send raw stream over Cloud Relay")
+                Log.e(TAG, "Cannot send raw stream over Cloud/Relay without compression")
                 onComplete?.invoke(false)
             }
+        }
+    }
+
+    private fun dispatchMediaFallback(type: Byte, bytes: ByteArray, onComplete: ((Boolean) -> Unit)?) {
+        val custom = customServerRelay
+        if (custom != null && custom.isAvailable) {
+            Log.i(TAG, "Sending media via Custom Server Relay...")
+            custom.send(type, bytes) { relaySuccess ->
+                if (relaySuccess) {
+                    Log.i(TAG, "Media sent via Custom Server Relay")
+                    onComplete?.invoke(true)
+                } else if (cloudRelay.isAvailable) {
+                    Log.w(TAG, "Custom Relay failed, falling back to Firebase Cloud Relay...")
+                    cloudRelay.send(type, bytes) { fbSuccess ->
+                        if (fbSuccess) Log.i(TAG, "Media sent via Firebase Cloud Relay")
+                        else Log.e(TAG, "Firebase Cloud Relay failed to send media")
+                        onComplete?.invoke(fbSuccess)
+                    }
+                } else {
+                    onComplete?.invoke(false)
+                }
+            }
+        } else if (cloudRelay.isAvailable) {
+            Log.i(TAG, "No Custom Relay available, using Firebase Cloud Relay for media")
+            cloudRelay.send(type, bytes) { success ->
+                if (success) Log.i(TAG, "Media sent via Firebase Cloud Relay")
+                else Log.e(TAG, "Firebase Cloud Relay failed to send media")
+                onComplete?.invoke(success)
+            }
         } else {
-            Log.w(TAG, "No local receiver or Cloud Relay available for media")
+            Log.w(TAG, "No local receiver, Custom Relay, or Cloud Relay available for media")
             onComplete?.invoke(false)
         }
     }
@@ -611,6 +655,7 @@ class SentinelService : Service() {
                 webRtcClient?.connect()
                 Log.i(TAG, "WebRTC client restarted with new key after pairing")
             }
+            customServerRelay?.reconnect()
         }
         
         if (intent?.action == "ACTION_SEND_TEXT") {
@@ -764,7 +809,50 @@ class SentinelService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Error unregistering receiver", e)
         }
+        customServerRelay?.stop()
         webRtcClient?.cleanup()
         super.onDestroy()
+    }
+
+    // ======== Relayed Data Handling (TASK-034) ========
+
+    private fun handleRelayedData(type: Byte, payload: ByteArray) {
+        Log.i(TAG, "handleRelayedData: type=$type, size=${payload.size} bytes")
+        when (type) {
+            NetworkClient.TYPE_TEXT -> {
+                val text = String(payload, Charsets.UTF_8)
+                handler.post {
+                    try {
+                        val clipManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = android.content.ClipData.newPlainText("AirPaste", text)
+                        lastDirectClipText = text // Prevent echo loop!
+                        clipManager.setPrimaryClip(clip)
+                        android.widget.Toast.makeText(this, "Текст скопирован из AirPaste", android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to write relayed text to clipboard", e)
+                    }
+                }
+            }
+            NetworkClient.TYPE_IMAGE, NetworkClient.TYPE_SCREENSHOT, NetworkClient.TYPE_FILE -> {
+                saveIncomingRelayedFile(type, payload)
+            }
+        }
+    }
+
+    private fun saveIncomingRelayedFile(type: Byte, payload: ByteArray) {
+        handler.post {
+            try {
+                val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                val airPasteDir = java.io.File(downloadsDir, "AirPaste").also { it.mkdirs() }
+                val timestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val ext = if (type == NetworkClient.TYPE_IMAGE || type == NetworkClient.TYPE_SCREENSHOT) "jpg" else "bin"
+                val file = java.io.File(airPasteDir, "AirPaste_$timestamp.$ext")
+                file.writeBytes(payload)
+                Log.i(TAG, "Saved incoming relayed file to ${file.absolutePath}")
+                android.widget.Toast.makeText(this, "Получен файл в Загрузки/AirPaste", android.widget.Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to save incoming relayed file", e)
+            }
+        }
     }
 }

@@ -1,0 +1,426 @@
+package com.example.airpaste
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+/**
+ * High-performance OkHttp WebSocket client for AirPaste custom relay daemon (TASK-034).
+ * Connects to private Go relay server (e.g. ws://45.91.248.78:8765/ws).
+ * Implements [DataRelay] for seamless cascade fallback in [SentinelService].
+ */
+class CustomServerRelay(
+    private val context: Context,
+    private val cryptoManager: CryptoManager
+) : DataRelay {
+
+    companion object {
+        private const val TAG = "CustomServerRelay"
+        const val PREFS_NAME = "airpaste_prefs"
+        const val KEY_CUSTOM_RELAY_ENABLED = "custom_relay_enabled"
+        const val KEY_CUSTOM_RELAY_URL = "custom_relay_url"
+        const val KEY_CUSTOM_RELAY_TOKEN = "custom_relay_token"
+        const val KEY_LOSSLESS_MEDIA_ENABLED = "lossless_media_enabled"
+        const val DEFAULT_SERVER_URL = "ws://45.91.248.78:8765"
+
+        /**
+         * Standalone diagnostic test probe to verify reachability and latency of a custom relay server.
+         * Opens an ephemeral WebSocket, awaits the 'init' frame, measures RTT, and closes cleanly.
+         */
+        fun testConnection(
+            urlStr: String,
+            token: String,
+            onResult: (Boolean, Int?, String) -> Unit
+        ) {
+            val trimmedUrl = urlStr.trim()
+            if (trimmedUrl.isEmpty()) {
+                onResult(false, null, "Укажите адрес сервера ретрансляции")
+                return
+            }
+
+            var baseStr = trimmedUrl
+            if (!baseStr.startsWith("ws://") && !baseStr.startsWith("wss://")) {
+                baseStr = "ws://$baseStr"
+            }
+            if (baseStr.endsWith("/")) {
+                baseStr = baseStr.dropLast(1)
+            }
+
+            val tokenParam = if (token.trim().isNotEmpty()) "&token=${token.trim()}" else ""
+            val fullUrl = "$baseStr/ws?room=__probe__&role=android$tokenParam"
+
+            val probeClient = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .build()
+
+            val request = try {
+                Request.Builder().url(fullUrl).build()
+            } catch (e: Exception) {
+                onResult(false, null, "Некорректный формат URL: ${e.localizedMessage}")
+                return
+            }
+
+            val startTime = System.currentTimeMillis()
+            var isFinished = false
+            val handler = Handler(Looper.getMainLooper())
+
+            // 7-second watchdog
+            val watchdogRunnable = Runnable {
+                synchronized(probeClient) {
+                    if (!isFinished) {
+                        isFinished = true
+                        onResult(false, null, "Таймаут подключения: сервер не ответил за 7 секунд")
+                    }
+                }
+            }
+            handler.postDelayed(watchdogRunnable, 7000)
+
+            probeClient.newWebSocket(request, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    synchronized(probeClient) {
+                        if (isFinished) return
+                        isFinished = true
+                        handler.removeCallbacks(watchdogRunnable)
+                    }
+
+                    val latencyMs = (System.currentTimeMillis() - startTime).toInt().coerceAtLeast(1)
+                    webSocket.close(1000, "probe complete")
+                    handler.post {
+                        onResult(true, latencyMs, "Подключение успешно! Задержка: $latencyMs мс")
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    synchronized(probeClient) {
+                        if (isFinished) return
+                        isFinished = true
+                        handler.removeCallbacks(watchdogRunnable)
+                    }
+
+                    val code = response?.code
+                    val errorMsg = when {
+                        code == 401 -> "Ошибка 401: Неверный токен авторизации"
+                        code == 404 -> "Ошибка 404: Эндпоинт релея не найден"
+                        t.message?.contains("Failed to connect") == true || t.message?.contains("ECONNREFUSED") == true ->
+                            "Соединение отклонено (порт закрыт или сервер выключен)"
+                        else -> "Ошибка подключения: ${t.localizedMessage ?: t.message ?: "сбой сети"}"
+                    }
+
+                    handler.post {
+                        onResult(false, null, errorMsg)
+                    }
+                }
+            })
+        }
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val handler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    var isConnected: Boolean = false
+        private set
+
+    @Volatile
+    var isPeerOnline: Boolean = false
+        private set
+
+    val isEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CUSTOM_RELAY_ENABLED, false)
+
+    val serverUrl: String
+        get() = prefs.getString(KEY_CUSTOM_RELAY_URL, DEFAULT_SERVER_URL)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_SERVER_URL
+
+    val authToken: String
+        get() = prefs.getString(KEY_CUSTOM_RELAY_TOKEN, "")?.trim() ?: ""
+
+    val isLosslessMediaEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LOSSLESS_MEDIA_ENABLED, false)
+
+    override val isAvailable: Boolean
+        get() = isEnabled && isConnected && isPeerOnline
+
+    private var client: OkHttpClient? = null
+    private var webSocket: WebSocket? = null
+    private var isRunning: Boolean = false
+    private var roomId: String? = null
+    private var onDataReceivedCallback: ((Byte, ByteArray) -> Unit)? = null
+
+    private var reconnectAttempt: Int = 0
+    private var reconnectRunnable: Runnable? = null
+
+    init {
+        computeRoomId()
+    }
+
+    private fun computeRoomId() {
+        val secretBytes = cryptoManager.getSharedSecretBytes()
+        if (secretBytes != null) {
+            val md = MessageDigest.getInstance("SHA-256")
+            val hash = md.digest(secretBytes)
+            roomId = hash.joinToString("") { "%02x".format(it) }.take(32)
+        } else {
+            roomId = null
+        }
+    }
+
+    /**
+     * Start the custom relay connection using the paired secret key.
+     */
+    fun start(onDataReceived: (Byte, ByteArray) -> Unit) {
+        this.onDataReceivedCallback = onDataReceived
+        computeRoomId()
+
+        if (!isEnabled) {
+            Log.i(TAG, "CustomServerRelay is disabled in preferences. Standing by.")
+            stop()
+            return
+        }
+
+        if (roomId == null) {
+            Log.w(TAG, "Cannot start CustomServerRelay: Device not paired (missing secret key).")
+            stop()
+            return
+        }
+
+        isRunning = true
+        reconnectAttempt = 0
+        connect()
+    }
+
+    /**
+     * Stop and disconnect the custom relay client.
+     */
+    fun stop() {
+        isRunning = false
+        cancelReconnect()
+
+        try {
+            webSocket?.close(1000, "Service stopped")
+        } catch (e: Exception) {
+            Log.d(TAG, "Error closing websocket: ${e.message}")
+        }
+        webSocket = null
+        client = null
+
+        isConnected = false
+        isPeerOnline = false
+        Log.i(TAG, "CustomServerRelay stopped cleanly")
+    }
+
+    /**
+     * Reconnect when network state changes or configuration is updated.
+     */
+    fun reconnect() {
+        if (!isRunning && isEnabled) {
+            start(onDataReceivedCallback ?: return)
+            return
+        }
+        if (isRunning) {
+            cancelReconnect()
+            connect()
+        }
+    }
+
+    private fun connect() {
+        if (!isRunning || roomId == null) return
+
+        // Close any lingering connection
+        try {
+            webSocket?.cancel()
+        } catch (ignored: Exception) {}
+        webSocket = null
+
+        var baseStr = serverUrl
+        if (!baseStr.startsWith("ws://") && !baseStr.startsWith("wss://")) {
+            baseStr = "ws://$baseStr"
+        }
+        if (baseStr.endsWith("/")) {
+            baseStr = baseStr.dropLast(1)
+        }
+
+        val tokenParam = if (authToken.isNotEmpty()) "&token=$authToken" else ""
+        val url = "$baseStr/ws?room=$roomId&role=android$tokenParam"
+
+        Log.i(TAG, "Connecting to Custom Relay: $baseStr/ws?room=${roomId?.take(8)}...&role=android")
+
+        val okHttpClient = OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS) // Indefinite read for persistent socket
+            .build()
+        this.client = okHttpClient
+
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (e: Exception) {
+            Log.e(TAG, "Invalid WebSocket URL: $url", e)
+            scheduleReconnect()
+            return
+        }
+
+        webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                Log.i(TAG, "WebSocket handshake opened to $baseStr")
+                reconnectAttempt = 0
+                isConnected = true
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                handleTextMessage(text)
+            }
+
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                handleBinaryMessage(bytes.toByteArray())
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                Log.w(TAG, "WebSocket connection failure: ${t.localizedMessage ?: t.message} (HTTP ${response?.code})")
+                isConnected = false
+                isPeerOnline = false
+                scheduleReconnect()
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "WebSocket closed by remote: $code / $reason")
+                isConnected = false
+                isPeerOnline = false
+                if (isRunning) {
+                    scheduleReconnect()
+                }
+            }
+        })
+    }
+
+    private fun handleTextMessage(text: String) {
+        try {
+            val json = JSONObject(text)
+            when (json.optString("type")) {
+                "init" -> {
+                    val role = json.optString("role")
+                    val room = json.optString("room")
+                    Log.i(TAG, "Relay initialized. Role: $role, Room: ${room.take(8)}...")
+                    isConnected = true
+                }
+                "presence" -> {
+                    val peer = json.optString("peer")
+                    val status = json.optString("status")
+                    val online = (status == "online")
+                    Log.i(TAG, "Peer presence update: peer=$peer, status=$status")
+                    if (peer == "macos") {
+                        isPeerOnline = online
+                    }
+                }
+                "pong" -> {
+                    Log.d(TAG, "Received pong frame from relay")
+                }
+                else -> {
+                    Log.d(TAG, "Unhandled text frame: $text")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse text message: $text", e)
+        }
+    }
+
+    private fun handleBinaryMessage(raw: ByteArray) {
+        if (raw.isEmpty()) return
+        val type = raw[0]
+        val encryptedPayload = raw.copyOfRange(1, raw.size)
+
+        try {
+            val decrypted = cryptoManager.decrypt(encryptedPayload)
+            if (decrypted != null) {
+                Log.i(TAG, "Received binary payload via relay: type=$type, size=${decrypted.size} bytes")
+                onDataReceivedCallback?.invoke(type, decrypted)
+            } else {
+                Log.e(TAG, "Failed to decrypt binary payload from relay")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error decrypting relay packet", e)
+        }
+    }
+
+    /**
+     * Sends encrypted data packet over Custom Server Relay.
+     * Wire format: [type_byte][AES-256-GCM encrypted payload].
+     */
+    override fun send(type: Byte, data: ByteArray, onResult: (Boolean) -> Unit) {
+        val currentWs = webSocket
+        if (!isConnected || currentWs == null) {
+            Log.d(TAG, "Cannot send: CustomServerRelay is not connected")
+            onResult(false)
+            return
+        }
+
+        // Check OkHttp internal backpressure buffer (prevent OOM)
+        val currentQueue = currentWs.queueSize()
+        if (currentQueue > 2 * 1024 * 1024) {
+            Log.w(TAG, "WebSocket queue is congested ($currentQueue bytes). Dropping send.")
+            onResult(false)
+            return
+        }
+
+        try {
+            val encrypted = cryptoManager.encrypt(data)
+            if (encrypted == null) {
+                Log.e(TAG, "Encryption failed for payload")
+                onResult(false)
+                return
+            }
+            val packet = ByteArray(1 + encrypted.size)
+            packet[0] = type
+            System.arraycopy(encrypted, 0, packet, 1, encrypted.size)
+
+            val sent = currentWs.send(packet.toByteString())
+            if (sent) {
+                Log.i(TAG, "Dispatched binary packet type=$type (${packet.size} bytes) to relay")
+            } else {
+                Log.w(TAG, "Failed to enqueue packet to WebSocket")
+            }
+            onResult(sent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception encrypting/sending packet over relay", e)
+            onResult(false)
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (!isRunning) return
+        cancelReconnect()
+
+        reconnectAttempt++
+        // Exponential backoff with jitter: min(30s, 1s * 2^(attempt-1)) + jitter
+        val baseDelay = (1000L * (1 shl (reconnectAttempt - 1).coerceAtMost(5))).coerceAtMost(30_000L)
+        val jitter = Random.nextLong(100L, 500L)
+        val delay = baseDelay + jitter
+
+        Log.i(TAG, "Scheduling Custom Relay reconnect #$reconnectAttempt in ${delay}ms")
+
+        val runnable = Runnable {
+            if (isRunning) {
+                connect()
+            }
+        }
+        reconnectRunnable = runnable
+        handler.postDelayed(runnable, delay)
+    }
+
+    private fun cancelReconnect() {
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+}

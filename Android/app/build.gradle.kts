@@ -57,6 +57,9 @@ dependencies {
     // WebRTC for P2P file transfer
     implementation("io.getstream:stream-webrtc-android:1.2.1")
     
+    // OkHttp for WebSocket Custom Server Relay (TASK-034)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
