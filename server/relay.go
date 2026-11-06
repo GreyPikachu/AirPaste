@@ -276,6 +276,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close(websocket.StatusInternalError, "terminating connection")
+	conn.SetReadLimit(64 * 1024 * 1024)
 
 	client, otherPeer, err := h.register(roomID, role, conn)
 	if err != nil {

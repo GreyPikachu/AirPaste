@@ -6,7 +6,7 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=/usr/local/bin
-ExecStart=/usr/local/bin/airpaste-relay -port :8765 -token YOUR_SECRET_TOKEN
+ExecStart=/usr/local/bin/airpaste-relay -port :8765
 Restart=always
 RestartSec=5s
 

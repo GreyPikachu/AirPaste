@@ -230,6 +230,11 @@ class CustomServerRelay(
             return
         }
         if (isRunning) {
+            // If already connected and healthy, do not violently tear down the socket
+            if (isConnected && webSocket != null) {
+                Log.d(TAG, "reconnect() ignored: CustomServerRelay is already actively connected.")
+                return
+            }
             cancelReconnect()
             connect()
         }
@@ -237,12 +242,16 @@ class CustomServerRelay(
 
     private fun connect() {
         if (!isRunning || roomId == null) return
+        cancelReconnect()
 
         // Close any lingering connection
-        try {
-            webSocket?.cancel()
-        } catch (ignored: Exception) {}
+        val oldWs = webSocket
         webSocket = null
+        isConnected = false
+        isPeerOnline = false
+        try {
+            oldWs?.cancel()
+        } catch (ignored: Exception) {}
 
         var baseStr = serverUrl
         if (!baseStr.startsWith("ws://") && !baseStr.startsWith("wss://")) {
@@ -274,20 +283,31 @@ class CustomServerRelay(
 
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket) {
+                    Log.d(TAG, "onOpen ignored for stale socket")
+                    ws.close(1000, "stale socket")
+                    return
+                }
                 Log.i(TAG, "WebSocket handshake opened to $baseStr")
                 reconnectAttempt = 0
                 isConnected = true
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== webSocket) return
                 handleTextMessage(text)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (ws !== webSocket) return
                 handleBinaryMessage(bytes.toByteArray())
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== webSocket) {
+                    Log.d(TAG, "onFailure ignored for stale socket: ${t.message}")
+                    return
+                }
                 Log.w(TAG, "WebSocket connection failure: ${t.localizedMessage ?: t.message} (HTTP ${response?.code})")
                 isConnected = false
                 isPeerOnline = false
@@ -295,10 +315,15 @@ class CustomServerRelay(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) {
+                    Log.d(TAG, "onClosed ignored for stale socket: $code / $reason")
+                    return
+                }
                 Log.i(TAG, "WebSocket closed by remote: $code / $reason")
                 isConnected = false
                 isPeerOnline = false
-                if (isRunning) {
+                // Do not reconnect on normal closure (1000) or if replaced by newer peer session (1008)
+                if (isRunning && code != 1000 && code != 1008) {
                     scheduleReconnect()
                 }
             }

@@ -24,7 +24,8 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AirPaste">
+        android:theme="@style/Theme.AirPaste"
+        android:usesCleartextTraffic="true">
 
         <service
             android:name=".SentinelService"
