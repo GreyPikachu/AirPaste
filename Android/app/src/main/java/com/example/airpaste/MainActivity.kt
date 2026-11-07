@@ -536,18 +536,23 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                                   .putBoolean("cloud_relay_enabled", relayEnabled)
                             android.util.Log.i("MainActivity", "Imported Cloud Relay config from QR: proj=$relayProj enabled=$relayEnabled")
                         }
-                        editor.apply()
+                        editor.commit()
                         
-                        // Send success signal to Mac
+                        // Send success signal to Mac with explicit direct IP/port
                         val deviceNameForSignal = getDeviceName(context)
                         val pairIntent = android.content.Intent(context, SentinelService::class.java).apply {
                             action = "ACTION_PAIRING_SCANNED"
+                            putExtra("ip", ip)
+                            putExtra("port", port)
+                            putExtra("mac_name", macName)
                         }
                         context.startService(pairIntent)
                         
                         val serviceIntent = android.content.Intent(context, SentinelService::class.java).apply {
                             action = "ACTION_SEND_TEXT"
                             putExtra("text", "__PAIR_SUCCESS__:$deviceNameForSignal")
+                            putExtra("ip", ip)
+                            putExtra("port", port)
                         }
                         context.startService(serviceIntent)
                         

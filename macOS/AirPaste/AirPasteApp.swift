@@ -122,11 +122,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         
         let payload: Data
         if packetType.isEncrypted {
-            // Data from Cloud Relay needs to be decrypted if it's marked as encrypted
-            guard let decrypted = SecurityManager.shared.decrypt(data: data) else { return }
-            payload = decrypted
+            // Data from Cloud Relay needs to be decrypted if it's marked as encrypted.
+            // If already decrypted or plain, fall back to data directly.
+            if let decrypted = SecurityManager.shared.decrypt(data: data) {
+                payload = decrypted
+            } else {
+                payload = data
+            }
         } else {
-            payload = data
+            // If packet type is marked unencrypted, inspect if it was encrypted by sender anyway
+            if let decrypted = SecurityManager.shared.decrypt(data: data) {
+                payload = decrypted
+            } else {
+                payload = data
+            }
         }
         
         DispatchQueue.main.async {

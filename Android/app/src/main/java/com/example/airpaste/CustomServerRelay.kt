@@ -166,14 +166,16 @@ class CustomServerRelay(
         computeRoomId()
     }
 
-    private fun computeRoomId() {
+    fun computeRoomId() {
         val secretBytes = cryptoManager.getSharedSecretBytes()
         if (secretBytes != null) {
             val md = MessageDigest.getInstance("SHA-256")
             val hash = md.digest(secretBytes)
             roomId = hash.joinToString("") { "%02x".format(it) }.take(32)
+            Log.i(TAG, "CustomServerRelay roomId computed: ${roomId?.take(8)}...")
         } else {
             roomId = null
+            Log.w(TAG, "CustomServerRelay: No shared secret, roomId is null")
         }
     }
 
@@ -224,12 +226,25 @@ class CustomServerRelay(
     /**
      * Reconnect when network state changes or configuration is updated.
      */
-    fun reconnect() {
+    fun reconnect(force: Boolean = false) {
+        computeRoomId()
         if (!isRunning && isEnabled) {
             start(onDataReceivedCallback ?: return)
             return
         }
         if (isRunning) {
+            if (force) {
+                Log.i(TAG, "Forced reconnect requested. Resetting socket and reconnecting...")
+                try {
+                    webSocket?.close(1000, "Forced reconnect")
+                } catch (ignored: Exception) {}
+                webSocket = null
+                isConnected = false
+                isPeerOnline = false
+                cancelReconnect()
+                connect()
+                return
+            }
             // If already connected and healthy, do not violently tear down the socket
             if (isConnected && webSocket != null) {
                 Log.d(TAG, "reconnect() ignored: CustomServerRelay is already actively connected.")
@@ -364,16 +379,18 @@ class CustomServerRelay(
     private fun handleBinaryMessage(raw: ByteArray) {
         if (raw.isEmpty()) return
         val type = raw[0]
-        val encryptedPayload = raw.copyOfRange(1, raw.size)
+        val payload = raw.copyOfRange(1, raw.size)
 
         try {
-            val decrypted = cryptoManager.decrypt(encryptedPayload)
-            if (decrypted != null) {
-                Log.i(TAG, "Received binary payload via relay: type=$type, size=${decrypted.size} bytes")
-                onDataReceivedCallback?.invoke(type, decrypted)
-            } else {
-                Log.e(TAG, "Failed to decrypt binary payload from relay")
+            val decrypted = cryptoManager.decrypt(payload) ?: payload
+            val plainType = when (type) {
+                NetworkClient.TYPE_TEXT_ENCRYPTED -> NetworkClient.TYPE_TEXT
+                NetworkClient.TYPE_IMAGE_ENCRYPTED -> NetworkClient.TYPE_IMAGE
+                NetworkClient.TYPE_SCREENSHOT_ENCRYPTED -> NetworkClient.TYPE_SCREENSHOT
+                else -> type
             }
+            Log.i(TAG, "Received binary payload via relay: type=$plainType (rawType=$type), size=${decrypted.size} bytes")
+            onDataReceivedCallback?.invoke(plainType, decrypted)
         } catch (e: Exception) {
             Log.e(TAG, "Error decrypting relay packet", e)
         }
@@ -400,6 +417,12 @@ class CustomServerRelay(
         }
 
         try {
+            val encType = when (type) {
+                NetworkClient.TYPE_TEXT -> NetworkClient.TYPE_TEXT_ENCRYPTED
+                NetworkClient.TYPE_IMAGE -> NetworkClient.TYPE_IMAGE_ENCRYPTED
+                NetworkClient.TYPE_SCREENSHOT -> NetworkClient.TYPE_SCREENSHOT_ENCRYPTED
+                else -> type
+            }
             val encrypted = cryptoManager.encrypt(data)
             if (encrypted == null) {
                 Log.e(TAG, "Encryption failed for payload")
@@ -407,12 +430,12 @@ class CustomServerRelay(
                 return
             }
             val packet = ByteArray(1 + encrypted.size)
-            packet[0] = type
+            packet[0] = encType
             System.arraycopy(encrypted, 0, packet, 1, encrypted.size)
 
             val sent = currentWs.send(packet.toByteString())
             if (sent) {
-                Log.i(TAG, "Dispatched binary packet type=$type (${packet.size} bytes) to relay")
+                Log.i(TAG, "Dispatched binary packet type=$encType (${packet.size} bytes) to relay")
             } else {
                 Log.w(TAG, "Failed to enqueue packet to WebSocket")
             }

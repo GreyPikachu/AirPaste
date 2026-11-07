@@ -238,23 +238,29 @@ class SentinelService : Service() {
     // ======== Send data ========
 
     private fun getTargetHostAndPort(): Pair<String?, Int?> {
-        val host = discoveredHost ?: directIp
-        val port = discoveredPort ?: directPort
+        val host = directIp ?: discoveredHost
+        val port = directPort ?: discoveredPort
         return Pair(host, port)
     }
 
-    private fun sendText(text: String) {
-        val (host, port) = getTargetHostAndPort()
+    private fun sendText(text: String, overrideHost: String? = null, overridePort: Int? = null) {
+        val (host, port) = if (!overrideHost.isNullOrEmpty() && (overridePort ?: 0) > 0) {
+            Pair(overrideHost, overridePort)
+        } else {
+            getTargetHostAndPort()
+        }
         Log.i(TAG, "sendText() called. host=$host port=$port textLen=${text.length}")
         val dataBytes = text.toByteArray()
         if (host != null && port != null) {
             Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
             networkClient.sendData(host, port, NetworkClient.TYPE_TEXT, dataBytes) { success ->
                 if (!success) {
+                    Log.w(TAG, "Direct sendText failed to $host:$port. Dispatching fallback...")
                     dispatchTextFallback(dataBytes)
                 }
             }
         } else {
+            Log.w(TAG, "No direct target for sendText. Dispatching fallback...")
             dispatchTextFallback(dataBytes)
         }
     }
@@ -702,7 +708,14 @@ class SentinelService : Service() {
         loadDirectConnectionInfo()
         
         if (intent?.action == "ACTION_PAIRING_SCANNED") {
-            Log.i(TAG, "Pairing scanned, clearing mDNS cache to force new IP/Port")
+            Log.i(TAG, "Pairing scanned, updating direct connection info and clearing mDNS cache")
+            val explicitIp = intent.getStringExtra("ip")
+            val explicitPort = intent.getIntExtra("port", 0)
+            if (!explicitIp.isNullOrEmpty() && explicitPort > 0) {
+                directIp = explicitIp
+                directPort = explicitPort
+                Log.i(TAG, "Direct connection info updated from pairing intent: $directIp:$directPort")
+            }
             discoveredHost = null
             discoveredPort = null
             
@@ -714,18 +727,24 @@ class SentinelService : Service() {
                 webRtcClient?.connect()
                 Log.i(TAG, "WebRTC client restarted with new key after pairing")
             }
-            customServerRelay?.reconnect()
+            customServerRelay?.reconnect(force = true)
         }
         
         if (intent?.action == "ACTION_RECONNECT_RELAY") {
             Log.i(TAG, "ACTION_RECONNECT_RELAY received: reloading prefs and reconnecting CustomServerRelay...")
-            customServerRelay?.reconnect()
+            customServerRelay?.reconnect(force = true)
         }
         
         if (intent?.action == "ACTION_SEND_TEXT") {
             val text = intent.getStringExtra("text")
+            val explicitIp = intent.getStringExtra("ip")
+            val explicitPort = intent.getIntExtra("port", 0)
             if (text != null) {
-                sendText(text)
+                if (!explicitIp.isNullOrEmpty() && explicitPort > 0) {
+                    sendText(text, explicitIp, explicitPort)
+                } else {
+                    sendText(text)
+                }
             }
         } else if (intent?.action == ShareActivity.ACTION_SHARE_DATA) {
             val text = intent.getStringExtra(ShareActivity.EXTRA_TEXT)
