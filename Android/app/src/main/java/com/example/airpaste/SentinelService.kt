@@ -767,10 +767,14 @@ class SentinelService : Service() {
             Log.i(TAG, "Pairing scanned, updating direct connection info and clearing mDNS cache")
             val explicitIp = intent.getStringExtra("ip")
             val explicitPort = intent.getIntExtra("port", 0)
+            val explicitRelayUrl = intent.getStringExtra("custom_relay_url")
             if (!explicitIp.isNullOrEmpty() && explicitPort > 0) {
                 directIp = explicitIp
                 directPort = explicitPort
                 Log.i(TAG, "Direct connection info updated from pairing intent: $directIp:$directPort")
+            }
+            if (!explicitRelayUrl.isNullOrEmpty()) {
+                Log.i(TAG, "Custom relay URL configured from pairing intent: $explicitRelayUrl")
             }
             discoveredHost = null
             discoveredPort = null

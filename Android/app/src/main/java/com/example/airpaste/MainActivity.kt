@@ -506,20 +506,25 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                 val contents = result.contents
                 if (contents.startsWith("airpaste3://pair")) {
                     val uri = android.net.Uri.parse(contents)
-                    val key = uri.getQueryParameter("k")
+                    val rawKey = uri.getQueryParameter("k")
+                    // Защита от декодирования URL: восстанавливаем '+' если парсер query превратил его в пробел
+                    val key = rawKey?.replace(" ", "+")?.trim()
                     val ip = uri.getQueryParameter("ip") ?: ""
                     val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 0
                     val macName = uri.getQueryParameter("name") ?: if (ip.isNotEmpty()) "Mac at $ip:$port" else "Mac"
+                    val relayUrl = uri.getQueryParameter("relay")
 
-                    if (!key.isNullOrEmpty()) {
-                        CryptoManager(context).importKey(key)
-
+                    if (!key.isNullOrEmpty() && CryptoManager(context).importKey(key)) {
                         val prefs = context.getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
-                        prefs.edit()
+                        val editor = prefs.edit()
                             .putString("direct_ip", ip)
                             .putInt("direct_port", port)
                             .putString("mac_name", macName)
-                            .commit()
+                        if (!relayUrl.isNullOrEmpty()) {
+                            editor.putString("custom_relay_url", relayUrl)
+                            editor.putBoolean("custom_relay_enabled", true)
+                        }
+                        editor.commit()
 
                         val deviceNameForSignal = getDeviceName(context)
                         val pairIntent = android.content.Intent(context, SentinelService::class.java).apply {
@@ -527,6 +532,9 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                             putExtra("ip", ip)
                             putExtra("port", port)
                             putExtra("mac_name", macName)
+                            if (!relayUrl.isNullOrEmpty()) {
+                                putExtra("custom_relay_url", relayUrl)
+                            }
                         }
                         context.startService(pairIntent)
 
@@ -545,7 +553,8 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                 } else if (contents.startsWith("airpaste:")) {
                     val parts = contents.split(":")
                     if (parts.size >= 4) {
-                        val key = parts[1]
+                        val rawKey = parts[1]
+                        val key = rawKey.replace(" ", "+").trim()
                         val ip = parts[2]
                         val port = parts[3].toIntOrNull() ?: 0
                         
@@ -557,44 +566,46 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                             if (parts.size >= 5) parts.subList(4, parts.size).joinToString(":") else "Mac at $ip:$port"
                         }
                         
-                        CryptoManager(context).importKey(key)
-                        
-                        val prefs = context.getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
-                        val editor = prefs.edit()
-                             .putString("direct_ip", ip)
-                             .putInt("direct_port", port)
-                             .putString("mac_name", macName)
-                        
-                        if (isRelayIncluded) {
-                            val relayEnabled = parts[parts.size - 1] == "1"
-                            val relayKey = parts[parts.size - 2]
-                            val relayProj = parts[parts.size - 3]
-                            editor.putString("cloud_relay_project_id", relayProj)
-                                  .putString("cloud_relay_api_key", relayKey)
-                                  .putBoolean("cloud_relay_enabled", relayEnabled)
-                            android.util.Log.i("MainActivity", "Imported Cloud Relay config from QR: proj=$relayProj enabled=$relayEnabled")
+                        if (CryptoManager(context).importKey(key)) {
+                            val prefs = context.getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+                            val editor = prefs.edit()
+                                 .putString("direct_ip", ip)
+                                 .putInt("direct_port", port)
+                                 .putString("mac_name", macName)
+                            
+                            if (isRelayIncluded) {
+                                val relayEnabled = parts[parts.size - 1] == "1"
+                                val relayKey = parts[parts.size - 2]
+                                val relayProj = parts[parts.size - 3]
+                                editor.putString("cloud_relay_project_id", relayProj)
+                                      .putString("cloud_relay_api_key", relayKey)
+                                      .putBoolean("cloud_relay_enabled", relayEnabled)
+                                android.util.Log.i("MainActivity", "Imported Cloud Relay config from QR: proj=$relayProj enabled=$relayEnabled")
+                            }
+                            editor.commit()
+                            
+                            // Send success signal to Mac with explicit direct IP/port
+                            val deviceNameForSignal = getDeviceName(context)
+                            val pairIntent = android.content.Intent(context, SentinelService::class.java).apply {
+                                action = "ACTION_PAIRING_SCANNED"
+                                putExtra("ip", ip)
+                                putExtra("port", port)
+                                putExtra("mac_name", macName)
+                            }
+                            context.startService(pairIntent)
+                            
+                            val serviceIntent = android.content.Intent(context, SentinelService::class.java).apply {
+                                action = "ACTION_SEND_TEXT"
+                                putExtra("text", "__PAIR_SUCCESS__:$deviceNameForSignal")
+                                putExtra("ip", ip)
+                                putExtra("port", port)
+                            }
+                            context.startService(serviceIntent)
+                            
+                            android.widget.Toast.makeText(context, "Успешно привязано к $macName", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            android.widget.Toast.makeText(context, "Неверный ключ сопряжения", android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        editor.commit()
-                        
-                        // Send success signal to Mac with explicit direct IP/port
-                        val deviceNameForSignal = getDeviceName(context)
-                        val pairIntent = android.content.Intent(context, SentinelService::class.java).apply {
-                            action = "ACTION_PAIRING_SCANNED"
-                            putExtra("ip", ip)
-                            putExtra("port", port)
-                            putExtra("mac_name", macName)
-                        }
-                        context.startService(pairIntent)
-                        
-                        val serviceIntent = android.content.Intent(context, SentinelService::class.java).apply {
-                            action = "ACTION_SEND_TEXT"
-                            putExtra("text", "__PAIR_SUCCESS__:$deviceNameForSignal")
-                            putExtra("ip", ip)
-                            putExtra("port", port)
-                        }
-                        context.startService(serviceIntent)
-                        
-                        android.widget.Toast.makeText(context, "Успешно привязано к $macName", android.widget.Toast.LENGTH_SHORT).show()
                     } else {
                         android.widget.Toast.makeText(context, "Неверный формат QR-кода", android.widget.Toast.LENGTH_SHORT).show()
                     }

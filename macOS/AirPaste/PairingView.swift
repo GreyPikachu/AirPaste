@@ -14,11 +14,18 @@ struct PairingView: View {
     @State private var sessionUUID = UUID()
     
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let urlComponentAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
     
     var qrCodeData: String {
-        let cleanKey = base64Key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? base64Key
-        let cleanName = deviceName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? deviceName
-        return "airpaste3://pair?k=\(cleanKey)&s=\(sessionUUID.uuidString)&ip=\(ipAddress)&port=\(port)&name=\(cleanName)"
+        let cleanKey = base64Key.addingPercentEncoding(withAllowedCharacters: Self.urlComponentAllowed) ?? base64Key
+        let cleanName = deviceName.addingPercentEncoding(withAllowedCharacters: Self.urlComponentAllowed) ?? deviceName
+        var uri = "airpaste3://pair?k=\(cleanKey)&s=\(sessionUUID.uuidString)&ip=\(ipAddress)&port=\(port)&name=\(cleanName)"
+        let relay = CustomServerRelay.shared
+        if relay.isEnabled && !relay.serverUrl.isEmpty {
+            let cleanRelay = relay.serverUrl.addingPercentEncoding(withAllowedCharacters: Self.urlComponentAllowed) ?? ""
+            uri += "&relay=\(cleanRelay)"
+        }
+        return uri
     }
     
     var body: some View {
