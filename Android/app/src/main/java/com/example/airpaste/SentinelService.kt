@@ -759,17 +759,17 @@ class SentinelService : Service() {
 
     // ======== Monitoring setup ========
 
+    private fun setupLogcatWatcher() {
+        logcatWatcher = LogcatWatcher(this)
+        logcatWatcher?.start()
+    }
+
     private fun setupMediaMonitoring() {
         mediaSentinel = MediaSentinel(this) { uri, isScreenshot ->
             Log.d(TAG, "New media to sync: $uri, isScreenshot=$isScreenshot")
             sendMedia(uri, isScreenshot)
         }
         mediaSentinel?.start()
-    }
-
-    private fun setupLogcatWatcher() {
-        logcatWatcher = LogcatWatcher(this)
-        logcatWatcher?.start()
     }
 
     private fun setupDirectClipboardMonitoring() {
@@ -780,37 +780,23 @@ class SentinelService : Service() {
                 return@OnPrimaryClipChangedListener
             }
             lastDirectClipTime = now
-            Log.d(TAG, "Primary clip changed listener triggered")
-            try {
-                val clip = cm.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    val description = clip.description
-                    val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
-                    } else false
-
-                    if (!isSensitive) {
-                        val item = clip.getItemAt(0)
-                        val text = item.text?.toString()
-                        val uri = item.uri
-
-                        if (!text.isNullOrEmpty() && text != lastDirectClipText) {
-                            lastDirectClipText = text
-                            Log.i(TAG, "Direct clipboard text captured natively: ${text.take(20)}...")
-                            sendText(text)
-                        } else if (uri != null) {
-                            Log.i(TAG, "Direct clipboard uri captured natively: $uri")
-                            sendFileOrMedia(uri)
-                        }
-                    } else {
-                        Log.w(TAG, "Sensitive clip data detected, skipping direct sync")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Direct clipboard read failed: ${e.message}")
-            }
+            Log.i(TAG, ">>> Primary clip changed listener triggered in SentinelService! Triggering ClipboardSentinel reader... <<<")
+            launchClipboardReader()
         }
         cm.addPrimaryClipChangedListener(clipListener)
+        Log.i(TAG, "SentinelService clipListener registered successfully")
+    }
+
+    private fun launchClipboardReader() {
+        try {
+            val intent = Intent(ClipboardSentinel.ACTION_TRIGGER_READER).apply {
+                `package` = packageName
+            }
+            sendBroadcast(intent)
+            Log.i(TAG, "ACTION_TRIGGER_READER broadcast dispatched from SentinelService to ClipboardSentinel")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to dispatch ACTION_TRIGGER_READER from SentinelService", e)
+        }
     }
 
     private fun registerClipboardReceiver() {
@@ -1019,6 +1005,7 @@ class SentinelService : Service() {
         Log.d(TAG, "Service stopping...")
         mediaSentinel?.stop()
         logcatWatcher?.stop()
+        logcatWatcher = null
         nsdHelper?.stopDiscovery()
         handler.removeCallbacksAndMessages(null)
 

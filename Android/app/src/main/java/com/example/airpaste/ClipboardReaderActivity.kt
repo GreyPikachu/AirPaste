@@ -11,6 +11,12 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 
+/*
+ * ====================================================================================================
+ * !!! КРИТИЧЕСКИ ВАЖНО ДЛЯ ЧТЕНИЯ БУФЕРА ОБМЕНА НА ANDROID 10+ !!!
+ * НЕ УДАЛЯТЬ! ЭТО ЕДИНСТВЕННЫЙ СПОСОБ СЧИТАТЬ CLIPBOARD В ФОНЕ ЧЕРЕЗ КРАТКОВРЕМЕННЫЙ ФОКУС ОКНА.
+ * ====================================================================================================
+ */
 class ClipboardReaderActivity : Activity() {
 
     companion object {
@@ -19,6 +25,9 @@ class ClipboardReaderActivity : Activity() {
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_URI = "extra_uri"
     }
+
+    private var hasHandled = false
+    private val watchdogHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,13 +46,13 @@ class ClipboardReaderActivity : Activity() {
             overridePendingTransition(0, 0)
         }
 
-        // ANR Safety Timeout: If we don't get focus within 500ms, close anyway
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (!isFinishing) {
-                Log.w(TAG, "Timeout waiting for focus, finishing to prevent ANR")
-                finish()
+        // ANR Safety Timeout: If we don't get focus within 350ms, close anyway
+        watchdogHandler.postDelayed({
+            if (!hasHandled && !isFinishing) {
+                Log.w(TAG, "Timeout waiting for focus (350ms), finishing to prevent ANR")
+                safeFinish()
             }
-        }, 500)
+        }, 350L)
     }
 
     override fun onResume() {
@@ -54,62 +63,82 @@ class ClipboardReaderActivity : Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         Log.d(TAG, "onWindowFocusChanged: hasFocus = $hasFocus")
-        if (hasFocus) {
+        if (hasFocus && !hasHandled) {
+            hasHandled = true
+            watchdogHandler.removeCallbacksAndMessages(null)
             readClipboardAndFinish()
         }
     }
 
     private fun readClipboardAndFinish() {
-        val clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clipData = clipboardManager.primaryClip
+        try {
+            val clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipData = clipboardManager?.primaryClip
 
-        Log.d(TAG, "readClipboardAndFinish: clipData itemCount = ${clipData?.itemCount ?: 0}")
+            Log.d(TAG, "readClipboardAndFinish: clipData itemCount = ${clipData?.itemCount ?: 0}")
 
-        if (clipData != null && clipData.itemCount > 0) {
-            val description = clipData.description
-            Log.d(TAG, "readClipboardAndFinish: Label = ${description.label}, MimeTypes = ${description.filterMimeTypes("*/*")?.joinToString()}")
+            if (clipData != null && clipData.itemCount > 0) {
+                val description = clipData.description
+                Log.d(TAG, "readClipboardAndFinish: Label = ${description.label}, MimeTypes = ${description.filterMimeTypes("*/*")?.joinToString()}")
 
-            // Check for sensitive data
-            val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
-            } else false
+                // Check for sensitive data
+                val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
+                } else false
 
-            if (!isSensitive) {
-                val item = clipData.getItemAt(0)
-                val uri = item.uri
-                val text = item.text?.toString()
+                if (!isSensitive) {
+                    val item = clipData.getItemAt(0)
+                    val uri = item.uri
+                    val text = item.text?.toString()
 
-                Log.d(TAG, "readClipboardAndFinish: uri = $uri, text length = ${text?.length ?: 0}")
-                
-                if (uri != null) {
-                    Log.i(TAG, "Legitimately read uri via Activity focus: $uri")
-                    val intent = Intent(ACTION_CLIPBOARD_DATA).apply {
-                        `package` = packageName
-                        putExtra(EXTRA_URI, uri.toString())
+                    Log.d(TAG, "readClipboardAndFinish: uri = $uri, text length = ${text?.length ?: 0}")
+                    
+                    if (uri != null) {
+                        Log.i(TAG, "Legitimately read uri via Activity focus: $uri")
+                        val intent = Intent(ACTION_CLIPBOARD_DATA).apply {
+                            `package` = packageName
+                            putExtra(EXTRA_URI, uri.toString())
+                        }
+                        sendBroadcast(intent)
+                        Log.d(TAG, "readClipboardAndFinish: Broadcast sent for uri")
+                    } else if (!text.isNullOrEmpty()) {
+                        Log.i(TAG, "Legitimately read text via Activity focus: ${text.take(20)}...")
+                        val intent = Intent(ACTION_CLIPBOARD_DATA).apply {
+                            `package` = packageName
+                            putExtra(EXTRA_TEXT, text)
+                        }
+                        sendBroadcast(intent)
+                        Log.d(TAG, "readClipboardAndFinish: Broadcast sent for text")
                     }
-                    sendBroadcast(intent)
-                    Log.d(TAG, "readClipboardAndFinish: Broadcast sent for uri")
-                } else if (!text.isNullOrEmpty()) {
-                    Log.i(TAG, "Legitimately read text via Activity focus: ${text.take(20)}...")
-                    val intent = Intent(ACTION_CLIPBOARD_DATA).apply {
-                        `package` = packageName
-                        putExtra(EXTRA_TEXT, text)
-                    }
-                    sendBroadcast(intent)
-                    Log.d(TAG, "readClipboardAndFinish: Broadcast sent for text")
+                } else {
+                    Log.w(TAG, "Sensitive data, skipping")
                 }
             } else {
-                Log.w(TAG, "Sensitive data, skipping")
+                Log.w(TAG, "No clip data available even with focus")
             }
-        } else {
-            Log.w(TAG, "No clip data available even with focus")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading clipboard in Activity", e)
+        } finally {
+            safeFinish()
         }
+    }
 
-        finish()
-        Log.d(TAG, "readClipboardAndFinish: finish() called")
+    private fun safeFinish() {
+        hasHandled = true
+        watchdogHandler.removeCallbacksAndMessages(null)
+        ClipboardSentinel.isReaderLaunching.set(false)
+        if (!isFinishing) {
+            finish()
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        watchdogHandler.removeCallbacksAndMessages(null)
+        ClipboardSentinel.isReaderLaunching.set(false)
     }
 }
