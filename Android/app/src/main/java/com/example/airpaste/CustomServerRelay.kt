@@ -15,6 +15,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
+import com.example.airpaste.transport.AirWireCodec
 
 /**
  * High-performance OkHttp WebSocket client for AirPaste custom relay daemon (TASK-034).
@@ -158,6 +159,7 @@ class CustomServerRelay(
     private var isRunning: Boolean = false
     private var roomId: String? = null
     private var onDataReceivedCallback: ((Byte, ByteArray) -> Unit)? = null
+    var onAirWireControlFrame: ((AirWireCodec.FrameHeader, ByteArray) -> Unit)? = null
 
     private var reconnectAttempt: Int = 0
     private var reconnectRunnable: Runnable? = null
@@ -378,6 +380,26 @@ class CustomServerRelay(
 
     private fun handleBinaryMessage(raw: ByteArray) {
         if (raw.isEmpty()) return
+
+        if (raw.size >= AirWireCodec.HEADER_SIZE) {
+            val version = (raw[0].toInt() and 0xFF) shr 4
+            if (version == AirWireCodec.PROTOCOL_VERSION || raw[0] == 0x22.toByte() || raw[0] == 0x23.toByte()) {
+                try {
+                    val header = AirWireCodec.parseHeader(raw)
+                    if (header.frameType == AirWireCodec.TYPE_ACK ||
+                        header.frameType == AirWireCodec.TYPE_ACK_FINAL ||
+                        header.frameType == AirWireCodec.TYPE_NACK_RESUME
+                    ) {
+                        Log.i(TAG, "Received AirWire v3 control frame via relay: type=${header.frameType}, offset=${header.byteOffset}")
+                        onAirWireControlFrame?.invoke(header, raw)
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Not an AirWire v3 control frame: ${e.message}")
+                }
+            }
+        }
+
         val type = raw[0]
         val payload = raw.copyOfRange(1, raw.size)
 

@@ -545,6 +545,9 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                             putExtra("port", port)
                         }
                         context.startService(serviceIntent)
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            context.startService(serviceIntent)
+                        }, 300)
 
                         android.widget.Toast.makeText(context, "Успешно привязано к $macName", android.widget.Toast.LENGTH_SHORT).show()
                     } else {

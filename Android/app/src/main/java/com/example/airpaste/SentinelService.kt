@@ -25,6 +25,8 @@ import androidx.core.app.NotificationCompat
 import com.example.airpaste.transport.PersistentLanSession
 import com.example.airpaste.transport.ResumableOutboxEngine
 import com.example.airpaste.transport.TransferPowerGuard
+import com.example.airpaste.transport.AirWireCodec
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -120,6 +122,9 @@ class SentinelService : Service() {
 
         // Initialize and start Custom Server Relay (TASK-034)
         customServerRelay = CustomServerRelay(this, cryptoManager).also { relay ->
+            relay.onAirWireControlFrame = { header, payload ->
+                resumableOutboxEngine?.onControlFrameReceived(header, payload)
+            }
             relay.start { type, payload ->
                 handleRelayedData(type, payload)
             }
@@ -299,12 +304,42 @@ class SentinelService : Service() {
     }
 
     private fun sendText(text: String, overrideHost: String? = null, overridePort: Int? = null) {
+        val masterKey = cryptoManager.getSharedSecretBytes()
+        val engine = resumableOutboxEngine
+        if (masterKey != null && engine != null) {
+            try {
+                val transferId = UUID.randomUUID()
+                val sessionKey = AirWireCodec.deriveSessionKey(masterKey, transferId)
+                val payload = text.toByteArray(Charsets.UTF_8)
+                val frame = AirWireCodec.encodeFrame(
+                    sessionKey = sessionKey,
+                    frameType = AirWireCodec.TYPE_CLIPBOARD_TEXT,
+                    transferId = transferId,
+                    byteOffset = 0L,
+                    payload = payload,
+                    flags = AirWireCodec.FLAG_URGENT
+                )
+                Log.i(TAG, "Enqueuing urgent text frame via AirWire v3 (transferId=$transferId, ${payload.size}B)")
+                engine.enqueueUrgentFrame(frame) { success ->
+                    if (!success) {
+                        Log.w(TAG, "AirWire v3 urgent delivery failed, trying legacy dispatch...")
+                        dispatchTextFallback(payload)
+                    } else {
+                        Log.i(TAG, "AirWire v3 urgent text delivered successfully!")
+                    }
+                }
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to encode/enqueue AirWire v3 urgent text frame", e)
+            }
+        }
+
         val (host, port) = if (!overrideHost.isNullOrEmpty() && (overridePort ?: 0) > 0) {
             Pair(overrideHost, overridePort)
         } else {
             getTargetHostAndPort()
         }
-        Log.i(TAG, "sendText() called. host=$host port=$port textLen=${text.length}")
+        Log.i(TAG, "sendText() legacy fallback called. host=$host port=$port textLen=${text.length}")
         val dataBytes = text.toByteArray()
         if (host != null && port != null) {
             Log.i(TAG, "Sending text to $host:$port (${dataBytes.size} bytes)")
@@ -408,10 +443,35 @@ class SentinelService : Service() {
     }
 
     private fun sendFile(uri: android.net.Uri, onComplete: ((Boolean) -> Unit)? = null) {
-        // ВАЖНО: Uri-разрешение живёт только пока обрабатывается Intent.
-        // TCP-таймаут (2с) убивает разрешение раньше, чем срабатывает фоллбэк.
-        // Решение: копируем файл в наш кэш СЕЙЧАС, пока разрешение есть.
         val (name, size) = getFileInfo(uri)
+        val engine = resumableOutboxEngine
+        if (engine != null && size > 0) {
+            Log.i(TAG, "AirWire v3 Zero-Copy streaming file: $name ($size bytes) from $uri")
+            updateProgressNotification(0, name)
+            engine.enqueueFileTransfer(
+                sourceUri = uri,
+                fileName = name,
+                totalSize = size,
+                onProgress = { progress ->
+                    updateProgressNotification(progress, name)
+                },
+                onComplete = { success ->
+                    restoreDefaultNotification()
+                    if (success) {
+                        Log.i(TAG, "AirWire v3 file transfer completed: $name")
+                        onComplete?.invoke(true)
+                    } else {
+                        Log.w(TAG, "AirWire v3 file transfer failed for $name. Trying legacy fallback...")
+                        sendLegacyFile(uri, name, size, onComplete)
+                    }
+                }
+            )
+            return
+        }
+        sendLegacyFile(uri, name, size, onComplete)
+    }
+
+    private fun sendLegacyFile(uri: android.net.Uri, name: String, size: Long, onComplete: ((Boolean) -> Unit)? = null) {
         val cachedFile = copyUriToCache(uri, name)
         if (cachedFile == null) {
             Log.e(TAG, "Failed to cache file, cannot send")
@@ -571,9 +631,40 @@ class SentinelService : Service() {
         }
 
         // Standard path: WebP compression
-        if (hasLocal) {
-            val compressed = imageCompressor.compress(contentResolver, uri)
-            if (compressed != null) {
+        val compressed = imageCompressor.compress(contentResolver, uri)
+        if (compressed != null) {
+            val masterKey = cryptoManager.getSharedSecretBytes()
+            val engine = resumableOutboxEngine
+            if (masterKey != null && engine != null && compressed.bytes.size <= AirWireCodec.MAX_CHUNK_SIZE) {
+                try {
+                    val transferId = UUID.randomUUID()
+                    val sessionKey = AirWireCodec.deriveSessionKey(masterKey, transferId)
+                    val frameType = if (isScreenshot) AirWireCodec.TYPE_MEDIA_SCREENSHOT else AirWireCodec.TYPE_MEDIA_IMAGE
+                    val frame = AirWireCodec.encodeFrame(
+                        sessionKey = sessionKey,
+                        frameType = frameType,
+                        transferId = transferId,
+                        byteOffset = 0L,
+                        payload = compressed.bytes,
+                        flags = AirWireCodec.FLAG_URGENT
+                    )
+                    Log.i(TAG, "Sending compressed image via AirWire v3 urgent queue (${compressed.compressedSize / 1024}KB, transferId=$transferId)")
+                    engine.enqueueUrgentFrame(frame) { success ->
+                        if (success) {
+                            Log.i(TAG, "AirWire v3 urgent image delivered successfully")
+                            onComplete?.invoke(true)
+                        } else {
+                            Log.w(TAG, "AirWire v3 urgent media send failed. Falling back to legacy dispatch...")
+                            dispatchMediaFallback(type, compressed.bytes, uri, onComplete)
+                        }
+                    }
+                    return
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to encode AirWire v3 media frame", e)
+                }
+            }
+
+            if (hasLocal) {
                 Log.i(TAG, "Sending compressed image: ${compressed.compressedSize / 1024}KB " +
                         "(${compressed.width}x${compressed.height}), " +
                         "compressed in ${compressed.compressionTimeMs}ms")
@@ -585,6 +676,10 @@ class SentinelService : Service() {
                     }
                 }
             } else {
+                dispatchMediaFallback(type, compressed.bytes, uri, onComplete)
+            }
+        } else {
+            if (hasLocal) {
                 // Fallback: send raw stream
                 Log.w(TAG, "Compression failed, falling back to raw stream for: $uri")
                 try {
@@ -601,11 +696,6 @@ class SentinelService : Service() {
                     Log.e(TAG, "Failed to open media stream (fallback)", e)
                     onComplete?.invoke(false)
                 }
-            }
-        } else {
-            val compressed = imageCompressor.compress(contentResolver, uri)
-            if (compressed != null) {
-                dispatchMediaFallback(type, compressed.bytes, uri, onComplete)
             } else {
                 Log.e(TAG, "Cannot send raw stream over Cloud/Relay without compression")
                 onComplete?.invoke(false)

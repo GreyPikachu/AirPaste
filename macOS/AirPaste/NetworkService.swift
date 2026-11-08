@@ -2,12 +2,14 @@ import Foundation
 import Network
 import Combine
 import OSLog
+import CryptoKit
 
 class NetworkService: ObservableObject {
     private var listener: NWListener?
     private let logger = AppLogger(category: "NetworkService")
     private var pathMonitor: NWPathMonitor?
     private var lastPath: NWPath?
+    private var connectionParsers: [ObjectIdentifier: StreamFrameParser] = [:]
     
     @Published var status: String = "Starting..."
     var currentPort: UInt16? {
@@ -81,20 +83,167 @@ class NetworkService: ObservableObject {
     }
     
     private func handleNewConnection(_ connection: NWConnection) {
+        let connId = ObjectIdentifier(connection)
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
                 self?.logger.info("New connection ready: \(String(describing: connection.endpoint))")
-                self?.receivePacketType(from: connection)
+                self?.startReceiving(from: connection)
             case .failed(let error):
                 self?.logger.error("Connection failed: \(error.localizedDescription)")
+                self?.connectionParsers.removeValue(forKey: connId)
             case .cancelled:
                 self?.logger.info("Connection cancelled")
+                self?.connectionParsers.removeValue(forKey: connId)
             default:
                 break
             }
         }
         connection.start(queue: .main)
+    }
+
+    private func startReceiving(from connection: NWConnection) {
+        let connId = ObjectIdentifier(connection)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.logger.error("Connection receive error: \(error.localizedDescription)")
+                self.connectionParsers.removeValue(forKey: connId)
+                connection.cancel()
+                return
+            }
+
+            guard let data = content, !data.isEmpty else {
+                if isComplete {
+                    self.connectionParsers.removeValue(forKey: connId)
+                    connection.cancel()
+                }
+                return
+            }
+
+            let byte0 = data[0]
+            let isAirWireV3 = (data.count >= StreamFrameParser.headerSize) &&
+                (((byte0 >> 4) == 3) || (byte0 == 0x22) || (byte0 == 0x23))
+
+            if isAirWireV3 {
+                let parser = self.connectionParsers[connId] ?? {
+                    let newParser = StreamFrameParser()
+                    self.connectionParsers[connId] = newParser
+                    return newParser
+                }()
+                self.processAirWireBytes(data, from: connection, parser: parser)
+            } else {
+                // Legacy packet format
+                self.handleLegacyPacket(data, from: connection)
+            }
+        }
+    }
+
+    private func processAirWireBytes(_ data: Data, from connection: NWConnection, parser: StreamFrameParser) {
+        let connId = ObjectIdentifier(connection)
+        parser.feed(data, onFrameParsed: { [weak self] header, frameData in
+            guard let self = self else { return }
+            guard let masterKey = SecurityManager.shared.currentKey else {
+                self.logger.error("No master key available to decode AirWire v3 frame")
+                return
+            }
+            let sessionKey = AirWireHkdf.deriveSessionKey(masterKey: masterKey, transferId: header.transferId)
+            do {
+                let (_, decryptedPayload) = try StreamFrameParser.decodeSingleFrame(frameData, using: sessionKey)
+                self.logger.info("Decoded AirWire v3 frame over LAN: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count)B")
+
+                Task {
+                    let saveDir = BookmarkManager.shared.restoreBookmark() ??
+                        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
+                        URL(fileURLWithPath: NSTemporaryDirectory())
+
+                    if let controlFrame = await AirWireReceiverActor.shared.processIncomingFrame(
+                        header: header,
+                        payload: decryptedPayload,
+                        saveDirectory: saveDir,
+                        masterKey: masterKey,
+                        onTextDecoded: { text in
+                            NotificationCenter.default.post(
+                                name: .didReceiveTextData,
+                                object: text,
+                                userInfo: ["source": "status_lan".localized]
+                            )
+                        },
+                        onImageDecoded: { imgData, isScreenshot in
+                            NotificationCenter.default.post(
+                                name: .didReceiveImageData,
+                                object: imgData,
+                                userInfo: ["source": "status_lan".localized, "isScreenshot": isScreenshot]
+                            )
+                        }
+                    ) {
+                        connection.send(content: controlFrame, completion: .contentProcessed { err in
+                            if let err = err {
+                                self.logger.error("Failed to send ACK over LAN: \(err.localizedDescription)")
+                            }
+                        })
+                    }
+                }
+            } catch {
+                self.logger.error("Failed to decode AirWire v3 frame over LAN: \(error.localizedDescription)")
+            }
+        }, onError: { [weak self] error in
+            self?.logger.error("StreamFrameParser error over LAN: \(error.localizedDescription)")
+        })
+
+        // Continue persistent streaming on the same TCP connection
+        self.continueAirWireReading(from: connection, parser: parser)
+    }
+
+    private func continueAirWireReading(from connection: NWConnection, parser: StreamFrameParser) {
+        let connId = ObjectIdentifier(connection)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.logger.error("Persistent connection receive error: \(error.localizedDescription)")
+                self.connectionParsers.removeValue(forKey: connId)
+                connection.cancel()
+                return
+            }
+
+            if let data = content, !data.isEmpty {
+                self.processAirWireBytes(data, from: connection, parser: parser)
+            } else if isComplete {
+                self.connectionParsers.removeValue(forKey: connId)
+                connection.cancel()
+            }
+        }
+    }
+
+    private func handleLegacyPacket(_ data: Data, from connection: NWConnection) {
+        let typeByte = data[0]
+        guard let packetType = PacketType(rawValue: typeByte) else {
+            logger.error("Unknown packet type: 0x\(String(typeByte, radix: 16))")
+            connection.cancel()
+            return
+        }
+
+        if data.count >= 5 {
+            let sizeBytes = data.subdata(in: 1..<5)
+            let payloadSize = Int(sizeBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+            let accumulated = data.subdata(in: 5..<data.count)
+            if payloadSize > 0 && payloadSize < 50 * 1024 * 1024 {
+                if accumulated.count >= payloadSize {
+                    self.logger.info("Single-buffer legacy payload complete: \(accumulated.count) bytes")
+                    self.processPacket(type: packetType, payload: accumulated)
+                    connection.cancel()
+                } else {
+                    self.receivePayload(from: connection, type: packetType, expectedSize: payloadSize, accumulated: accumulated)
+                }
+                return
+            }
+        }
+
+        if packetType == .file || packetType == .fileEncrypted {
+            self.receiveFileMetadata(from: connection, type: packetType)
+        } else {
+            self.receiveStandardHeader(from: connection, type: packetType)
+        }
     }
     
     // MARK: - Android Binary Protocol Parser

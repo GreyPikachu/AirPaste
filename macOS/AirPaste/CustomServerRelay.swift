@@ -271,15 +271,81 @@ class CustomServerRelay: ObservableObject {
     
     private func handleBinaryMessage(_ data: Data) {
         guard data.count >= 1 else { return }
+        let byte0 = data[0]
+        let isAirWireV3 = (data.count >= StreamFrameParser.headerSize) &&
+            (((byte0 >> 4) == 3) || (byte0 == 0x22) || (byte0 == 0x23))
+
+        if isAirWireV3, let masterKey = lastSharedSecret ?? SecurityManager.shared.currentKey {
+            handleAirWireV3Frame(data, masterKey: masterKey)
+            return
+        }
+
         let packetType = data[0]
         let payload = data.subdata(in: 1..<data.count)
-        
-        logger.info("Received binary payload from relay: type=\(packetType), size=\(payload.count) bytes")
+
+        logger.info("Received legacy binary payload from relay: type=\(packetType), size=\(payload.count) bytes")
         onDataReceived?(packetType, payload)
     }
-    
+
+    private func handleAirWireV3Frame(_ rawFrame: Data, masterKey: SymmetricKey) {
+        do {
+            let header = try StreamFrameParser.parseHeader(rawFrame)
+            let sessionKey = AirWireHkdf.deriveSessionKey(masterKey: masterKey, transferId: header.transferId)
+            let (_, decryptedPayload) = try StreamFrameParser.decodeSingleFrame(rawFrame, using: sessionKey)
+
+            logger.info("Received AirWire v3 frame via relay: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count) bytes")
+
+            Task {
+                let saveDir = BookmarkManager.shared.restoreBookmark() ??
+                    FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
+                    URL(fileURLWithPath: NSTemporaryDirectory())
+
+                if let controlFrame = await AirWireReceiverActor.shared.processIncomingFrame(
+                    header: header,
+                    payload: decryptedPayload,
+                    saveDirectory: saveDir,
+                    masterKey: masterKey,
+                    onTextDecoded: { text in
+                        NotificationCenter.default.post(
+                            name: .didReceiveTextData,
+                            object: text,
+                            userInfo: ["source": "status_relay".localized]
+                        )
+                    },
+                    onImageDecoded: { imgData, isScreenshot in
+                        NotificationCenter.default.post(
+                            name: .didReceiveImageData,
+                            object: imgData,
+                            userInfo: ["source": "status_relay".localized, "isScreenshot": isScreenshot]
+                        )
+                    }
+                ) {
+                    self.sendRawBinary(controlFrame)
+                }
+            }
+        } catch {
+            logger.error("Failed to parse AirWire v3 frame from relay: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Sending
-    
+
+    func sendRawBinary(_ data: Data, completion: ((Bool) -> Void)? = nil) {
+        guard isConnected, let task = task else {
+            completion?(false)
+            return
+        }
+
+        task.send(.data(data)) { [weak self] error in
+            if let error = error {
+                self?.logger.error("Failed to send raw binary packet over relay: \(error.localizedDescription)")
+                completion?(false)
+            } else {
+                completion?(true)
+            }
+        }
+    }
+
     func sendData(type: UInt8, data: Data, completion: ((Bool) -> Void)? = nil) {
         guard isConnected, let task = task else {
             completion?(false)

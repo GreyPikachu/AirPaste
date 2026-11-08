@@ -9,6 +9,7 @@ import SwiftUI
 import Combine
 import CoreImage
 import UserNotifications
+import CryptoKit
 
 @main
 struct AirPasteApp: App {
@@ -118,6 +119,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     
     private func handleRelayedData(type: UInt8, data: Data) {
+        // 1. AirWire v3 frame detection and parsing
+        let byte0 = data.first ?? 0
+        let isAirWireV3 = (data.count >= StreamFrameParser.headerSize) &&
+            (((byte0 >> 4) == 3) || (byte0 == 0x22) || (byte0 == 0x23))
+
+        if isAirWireV3, let masterKey = SecurityManager.shared.currentKey {
+            do {
+                let header = try StreamFrameParser.parseHeader(data)
+                let sessionKey = AirWireHkdf.deriveSessionKey(masterKey: masterKey, transferId: header.transferId)
+                let (_, decryptedPayload) = try StreamFrameParser.decodeSingleFrame(data, using: sessionKey)
+
+                logger.info("Decoded AirWire v3 frame from Cloud Relay: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count)B")
+
+                Task {
+                    let saveDir = BookmarkManager.shared.restoreBookmark() ??
+                        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
+                        URL(fileURLWithPath: NSTemporaryDirectory())
+
+                    _ = await AirWireReceiverActor.shared.processIncomingFrame(
+                        header: header,
+                        payload: decryptedPayload,
+                        saveDirectory: saveDir,
+                        masterKey: masterKey,
+                        onTextDecoded: { text in
+                            NotificationCenter.default.post(
+                                name: .didReceiveTextData,
+                                object: text,
+                                userInfo: ["source": "status_cloud_relay".localized]
+                            )
+                        },
+                        onImageDecoded: { imgData, isScreenshot in
+                            NotificationCenter.default.post(
+                                name: .didReceiveImageData,
+                                object: imgData,
+                                userInfo: ["source": "status_cloud_relay".localized, "isScreenshot": isScreenshot]
+                            )
+                        }
+                    )
+                }
+                return
+            } catch {
+                logger.error("Failed to decode AirWire v3 frame from Cloud Relay: \(error.localizedDescription)")
+            }
+        }
+
         guard let packetType = NetworkService.PacketType(rawValue: type) else { return }
         
         let payload: Data
