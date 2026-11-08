@@ -423,9 +423,14 @@ class CustomServerRelay(
      * Wire format: [type_byte][AES-256-GCM encrypted payload].
      */
     override fun send(type: Byte, data: ByteArray, onResult: (Boolean) -> Unit) {
+        if (!isAvailable) {
+            Log.d(TAG, "Cannot send: CustomServerRelay is not available (enabled=$isEnabled, connected=$isConnected, peerOnline=$isPeerOnline)")
+            onResult(false)
+            return
+        }
         val currentWs = webSocket
-        if (!isConnected || currentWs == null) {
-            Log.d(TAG, "Cannot send: CustomServerRelay is not connected")
+        if (currentWs == null) {
+            Log.d(TAG, "Cannot send: CustomServerRelay webSocket is null")
             onResult(false)
             return
         }
@@ -472,6 +477,10 @@ class CustomServerRelay(
      * Sends pre-framed raw binary payload (e.g. AirWire v3 encrypted frame) directly over WebSocket.
      */
     fun sendRawBinary(rawFrame: ByteArray): Boolean {
+        if (!isAvailable) {
+            Log.w(TAG, "sendRawBinary skipped: relay is not available (enabled=$isEnabled, connected=$isConnected, peerOnline=$isPeerOnline)")
+            return false
+        }
         val currentWs = webSocket ?: return false
         if (!isConnected) return false
         if (currentWs.queueSize() > 32 * 1024 * 1024) return false

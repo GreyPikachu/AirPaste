@@ -150,7 +150,10 @@ class SentinelService : Service() {
                 } else false
             },
             sendUrgentViaIrohOrRelay = { frame ->
-                customServerRelay?.sendRawBinary(frame) ?: false
+                val custom = customServerRelay
+                if (custom != null && custom.isAvailable) {
+                    custom.sendRawBinary(frame)
+                } else false
             },
             sendUrgentViaFirestore = { frame ->
                 var success = false
@@ -171,7 +174,10 @@ class SentinelService : Service() {
             },
             streamFileChunkViaIrohOrRelay = { _, frame ->
                 powerGuard.touch()
-                customServerRelay?.sendRawBinary(frame) ?: false
+                val custom = customServerRelay
+                if (custom != null && custom.isAvailable) {
+                    custom.sendRawBinary(frame)
+                } else false
             }
         )
         createNotificationChannel()
