@@ -1,0 +1,137 @@
+//
+//  AirWireReceiverActor.swift
+//  AirPaste
+//
+//  Created for AirWire v3 transport core.
+//
+
+import Cocoa
+import CryptoKit
+import UserNotifications
+
+/// Единый потокобезопасный актор приёма и маршрутизации всех кадров AirWire v3 на macOS.
+/// Полностью устраняет Атаку 02 (Silent Black-Hole File Drop): ACK отправляется ТОЛЬКО после записи чанка на диск!
+public actor AirWireReceiverActor {
+    public static let shared = AirWireReceiverActor()
+
+    private var seenSingleFrameTransfers = Set<UUID>()
+    private var seenOrder = [UUID]()
+    private let maxCacheSize = 1024
+
+    public init() {}
+
+    public func processIncomingFrame(
+        header: AirWireHeader,
+        payload: Data,
+        saveDirectory: URL,
+        masterKey: SymmetricKey,
+        onTextDecoded: (@MainActor @Sendable (String) -> Void)? = nil,
+        onImageDecoded: (@MainActor @Sendable (Data, Bool) -> Void)? = nil
+    ) async -> Data? {
+        let transferId = header.transferId
+
+        switch header.frameType {
+        case StreamFrameParser.typePairHandshake, StreamFrameParser.typeClipboardText:
+            if !seenSingleFrameTransfers.contains(transferId) {
+                recordSeen(transferId)
+                if let text = String(data: payload, encoding: .utf8) {
+                    await MainActor.run {
+                        onTextDecoded?(text)
+                    }
+                }
+            }
+            return StreamFrameParser.buildControlFrame(
+                frameType: StreamFrameParser.typeAck,
+                transferId: transferId,
+                byteOffset: header.byteOffset,
+                using: masterKey
+            )
+
+        case StreamFrameParser.typeMediaImage, StreamFrameParser.typeMediaScreenshot:
+            if !seenSingleFrameTransfers.contains(transferId) {
+                recordSeen(transferId)
+                let isScreenshot = (header.frameType == StreamFrameParser.typeMediaScreenshot)
+                await MainActor.run {
+                    onImageDecoded?(payload, isScreenshot)
+                }
+            }
+            return StreamFrameParser.buildControlFrame(
+                frameType: StreamFrameParser.typeAck,
+                transferId: transferId,
+                byteOffset: header.byteOffset,
+                using: masterKey
+            )
+
+        case StreamFrameParser.typeFileMeta:
+            do {
+                try await FileTransferResumeTracker.shared.registerTransfer(
+                    header: header,
+                    metaPayload: payload,
+                    saveDirectory: saveDirectory
+                )
+                return StreamFrameParser.buildControlFrame(
+                    frameType: StreamFrameParser.typeAck,
+                    transferId: transferId,
+                    byteOffset: 0,
+                    using: masterKey
+                )
+            } catch {
+                return nil
+            }
+
+        case StreamFrameParser.typeFileChunk:
+            let writeResult = await FileTransferResumeTracker.shared.writeChunkAndCheckProgress(
+                header: header,
+                decryptedChunk: payload
+            )
+
+            switch writeResult {
+            case .writtenNeedMore(let ackByteOffset):
+                return StreamFrameParser.buildControlFrame(
+                    frameType: StreamFrameParser.typeAck,
+                    transferId: transferId,
+                    byteOffset: ackByteOffset,
+                    using: masterKey
+                )
+
+            case .missingSessionOrGap(let expectedByteOffset):
+                return await FileTransferResumeTracker.shared.buildNackResumeFrame(
+                    for: transferId,
+                    expectedByteOffset: expectedByteOffset,
+                    using: masterKey
+                )
+
+            case .completed(let success, let finalURL, let fileName):
+                if success, let url = finalURL {
+                    await MainActor.run {
+                        FileTransferManager.shared.activeTransfers.removeAll { $0.filename == fileName }
+                        NotificationCenter.default.post(
+                            name: .didUpdateClipboardHistory,
+                            object: HistoryItem(text: "Файл: \(fileName)", fileURL: url)
+                        )
+                    }
+                }
+                let statusByte = Data([success ? 0x01 : 0x00])
+                return StreamFrameParser.buildControlFrame(
+                    frameType: StreamFrameParser.typeAckFinal,
+                    transferId: transferId,
+                    byteOffset: header.byteOffset,
+                    payload: statusByte,
+                    using: masterKey
+                )
+            }
+
+        default:
+            return nil
+        }
+    }
+
+    private func recordSeen(_ id: UUID) {
+        seenSingleFrameTransfers.insert(id)
+        seenOrder.append(id)
+        if seenOrder.count > maxCacheSize {
+            let oldest = seenOrder.removeFirst()
+            seenSingleFrameTransfers.remove(oldest)
+        }
+    }
+}

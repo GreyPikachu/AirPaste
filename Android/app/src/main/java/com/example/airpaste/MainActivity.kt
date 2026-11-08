@@ -504,7 +504,45 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
         if (result.contents != null) {
             try {
                 val contents = result.contents
-                if (contents.startsWith("airpaste:")) {
+                if (contents.startsWith("airpaste3://pair")) {
+                    val uri = android.net.Uri.parse(contents)
+                    val key = uri.getQueryParameter("k")
+                    val ip = uri.getQueryParameter("ip") ?: ""
+                    val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 0
+                    val macName = uri.getQueryParameter("name") ?: if (ip.isNotEmpty()) "Mac at $ip:$port" else "Mac"
+
+                    if (!key.isNullOrEmpty()) {
+                        CryptoManager(context).importKey(key)
+
+                        val prefs = context.getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
+                        prefs.edit()
+                            .putString("direct_ip", ip)
+                            .putInt("direct_port", port)
+                            .putString("mac_name", macName)
+                            .commit()
+
+                        val deviceNameForSignal = getDeviceName(context)
+                        val pairIntent = android.content.Intent(context, SentinelService::class.java).apply {
+                            action = "ACTION_PAIRING_SCANNED"
+                            putExtra("ip", ip)
+                            putExtra("port", port)
+                            putExtra("mac_name", macName)
+                        }
+                        context.startService(pairIntent)
+
+                        val serviceIntent = android.content.Intent(context, SentinelService::class.java).apply {
+                            action = "ACTION_SEND_TEXT"
+                            putExtra("text", "__PAIR_SUCCESS__:$deviceNameForSignal")
+                            putExtra("ip", ip)
+                            putExtra("port", port)
+                        }
+                        context.startService(serviceIntent)
+
+                        android.widget.Toast.makeText(context, "Успешно привязано к $macName", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        android.widget.Toast.makeText(context, "Неверный ключ сопряжения", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                } else if (contents.startsWith("airpaste:")) {
                     val parts = contents.split(":")
                     if (parts.size >= 4) {
                         val key = parts[1]

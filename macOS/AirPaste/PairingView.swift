@@ -11,16 +11,14 @@ struct PairingView: View {
     
     @State private var qrImage: NSImage? = nil
     @State private var isCopied: Bool = false
+    @State private var sessionUUID = UUID()
     
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     
     var qrCodeData: String {
-        let relay = CloudRelayManager.shared
-        if relay.isEnabled && !relay.projectId.isEmpty && !relay.apiKey.isEmpty {
-            return "airpaste:\(base64Key):\(ipAddress):\(port):\(deviceName):\(relay.projectId):\(relay.apiKey):1"
-        } else {
-            return "airpaste:\(base64Key):\(ipAddress):\(port):\(deviceName)"
-        }
+        let cleanKey = base64Key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? base64Key
+        let cleanName = deviceName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? deviceName
+        return "airpaste3://pair?k=\(cleanKey)&s=\(sessionUUID.uuidString)&ip=\(ipAddress)&port=\(port)&name=\(cleanName)"
     }
     
     var body: some View {
@@ -177,7 +175,7 @@ struct PairingView: View {
     private static func generateQRCode(from string: String) -> NSImage? {
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(string.utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
+        filter.setValue("H", forKey: "inputCorrectionLevel")
         
         guard let outputImage = filter.outputImage else { return nil }
         // Scale to 10x for crisp sharpness on Retina displays

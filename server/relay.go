@@ -147,22 +147,22 @@ func (h *Hub) register(roomID, role string, conn *websocket.Conn) (*Client, *Cli
 	h.mu.Unlock()
 
 	room.mu.Lock()
-	defer room.mu.Unlock()
-
-	// If client with same role already exists, close it cleanly
-	if oldClient, ok := room.peers[role]; ok {
-		slog.Warn("replacing existing peer with same role", "room", roomID, "role", role)
-		_ = oldClient.conn.Close(websocket.StatusPolicyViolation, "session superseded")
-	}
-
+	oldClient, hasOld := room.peers[role]
 	client := &Client{
 		role: role,
 		room: room,
 		conn: conn,
 	}
 	room.peers[role] = client
-
 	otherPeer := room.getOtherPeerLocked(role)
+	room.mu.Unlock()
+
+	// If client with same role already exists, close it cleanly outside room.mu lock to prevent deadlock
+	if hasOld && oldClient != nil {
+		slog.Warn("replacing existing peer with same role", "room", roomID, "role", role)
+		_ = oldClient.conn.Close(websocket.StatusPolicyViolation, "session superseded")
+	}
+
 	return client, otherPeer, nil
 }
 

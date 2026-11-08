@@ -162,6 +162,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 
                 // Закрываем QR-окно (если оно открыто)
                 if let window = self.pairingWindow {
+                    window.orderOut(nil)
                     window.close()
                     self.pairingWindow = nil
                 }
