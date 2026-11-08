@@ -54,7 +54,7 @@ class ShareActivity : Activity() {
                 }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE == action && type != null) {
-            val imageUris = if (Build.VERSION.SDK_INT >= Build.VERSION.SDK_INT) {
+            val imageUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {
                 @Suppress("DEPRECATION")

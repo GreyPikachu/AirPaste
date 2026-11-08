@@ -22,6 +22,12 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.example.airpaste.transport.PersistentLanSession
+import com.example.airpaste.transport.ResumableOutboxEngine
+import com.example.airpaste.transport.TransferPowerGuard
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 class SentinelService : Service() {
 
@@ -41,6 +47,10 @@ class SentinelService : Service() {
     private var customServerRelay: CustomServerRelay? = null
     private lateinit var cryptoManager: CryptoManager
     private var webRtcClient: WebRTCSignalingClient? = null
+    private lateinit var powerGuard: TransferPowerGuard
+    private var persistentLanSession: PersistentLanSession? = null
+    private var resumableOutboxEngine: ResumableOutboxEngine? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     
     private var discoveredHost: String? = null
     private var discoveredPort: Int? = null
@@ -114,6 +124,51 @@ class SentinelService : Service() {
                 handleRelayedData(type, payload)
             }
         }
+
+        // Initialize AirWire v3 Transport Core (TASK-043)
+        powerGuard = TransferPowerGuard(this)
+        persistentLanSession = PersistentLanSession(
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            secretKeyProvider = { cryptoManager.getSharedSecretKey() },
+            onControlFrameFromMac = { header, payload ->
+                resumableOutboxEngine?.onControlFrameReceived(header, payload)
+            }
+        )
+        resumableOutboxEngine = ResumableOutboxEngine(
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            contentResolver = contentResolver,
+            secretKeyProvider = { cryptoManager.getSharedSecretKey() },
+            sendUrgentViaLan = { frame ->
+                val (host, port) = getTargetHostAndPort()
+                if (host != null && port != null) {
+                    persistentLanSession?.sendFrameOverPersistentLan(host, port, frame) ?: false
+                } else false
+            },
+            sendUrgentViaIrohOrRelay = { frame ->
+                customServerRelay?.sendRawBinary(frame) ?: false
+            },
+            sendUrgentViaFirestore = { frame ->
+                var success = false
+                val latch = java.util.concurrent.CountDownLatch(1)
+                cloudRelay.send(NetworkClient.TYPE_TEXT, frame) { res ->
+                    success = res
+                    latch.countDown()
+                }
+                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                success
+            },
+            streamFileChunkViaLan = { _, frame ->
+                powerGuard.touch()
+                val (host, port) = getTargetHostAndPort()
+                if (host != null && port != null) {
+                    persistentLanSession?.sendFrameOverPersistentLan(host, port, frame) ?: false
+                } else false
+            },
+            streamFileChunkViaIrohOrRelay = { _, frame ->
+                powerGuard.touch()
+                customServerRelay?.sendRawBinary(frame) ?: false
+            }
+        )
         createNotificationChannel()
         acquireMulticastLock()
         setupMediaMonitoring()
@@ -628,11 +683,11 @@ class SentinelService : Service() {
     }
 
     private fun setupDirectClipboardMonitoring() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.addPrimaryClipChangedListener {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipListener = ClipboardManager.OnPrimaryClipChangedListener {
             val now = System.currentTimeMillis()
             if (now - lastDirectClipTime < 350L) {
-                return@addPrimaryClipChangedListener
+                return@OnPrimaryClipChangedListener
             }
             lastDirectClipTime = now
             Log.d(TAG, "Primary clip changed listener triggered")
@@ -665,6 +720,7 @@ class SentinelService : Service() {
                 Log.w(TAG, "Direct clipboard read failed: ${e.message}")
             }
         }
+        cm.addPrimaryClipChangedListener(clipListener)
     }
 
     private fun registerClipboardReceiver() {
@@ -851,6 +907,8 @@ class SentinelService : Service() {
         super.onTimeout(startId, fgsType)
         Log.w(TAG, "Foreground service timeout reached for type: $fgsType. Performing graceful stop.")
         try {
+            resumableOutboxEngine?.pauseAllActiveTransfers()
+            powerGuard.releaseAllLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         } catch (e: Exception) {
@@ -869,6 +927,15 @@ class SentinelService : Service() {
         logcatWatcher?.stop()
         nsdHelper?.stopDiscovery()
         handler.removeCallbacksAndMessages(null)
+
+        clipListener?.let { listener ->
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.removePrimaryClipChangedListener(listener)
+        }
+        clipListener = null
+        persistentLanSession?.close()
+        resumableOutboxEngine?.shutdown()
+        powerGuard.releaseAllLocks()
         
         // Release multicast lock
         multicastLock?.let {

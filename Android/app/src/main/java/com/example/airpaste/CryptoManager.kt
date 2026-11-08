@@ -184,6 +184,10 @@ class CryptoManager(context: Context) {
         return cachedKey?.encoded
     }
 
+    fun getSharedSecretKey(): javax.crypto.SecretKey? {
+        return cachedKey
+    }
+
     private fun storeKey(base64Key: String) {
         prefs.edit().putString(KEY_SHARED_SECRET, base64Key).apply()
         val keyBytes = Base64.decode(base64Key, Base64.NO_WRAP)

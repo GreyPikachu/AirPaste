@@ -446,6 +446,21 @@ class CustomServerRelay(
         }
     }
 
+    /**
+     * Sends pre-framed raw binary payload (e.g. AirWire v3 encrypted frame) directly over WebSocket.
+     */
+    fun sendRawBinary(rawFrame: ByteArray): Boolean {
+        val currentWs = webSocket ?: return false
+        if (!isConnected) return false
+        if (currentWs.queueSize() > 32 * 1024 * 1024) return false
+        return try {
+            currentWs.send(rawFrame.toByteString())
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending raw binary frame over relay", e)
+            false
+        }
+    }
+
     private fun scheduleReconnect() {
         if (!isRunning) return
         cancelReconnect()
