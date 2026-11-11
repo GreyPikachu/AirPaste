@@ -133,9 +133,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 logger.info("Decoded AirWire v3 frame from Cloud Relay: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count)B")
 
                 Task {
-                    let saveDir = BookmarkManager.shared.restoreBookmark() ??
-                        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
-                        URL(fileURLWithPath: NSTemporaryDirectory())
+                    let saveDir = FileTransferManager.shared.saveDirectory
 
                     _ = await AirWireReceiverActor.shared.processIncomingFrame(
                         header: header,

@@ -12,7 +12,7 @@ class FileTransferManager: ObservableObject {
     @Published var activeTransfers: [Transfer] = []
     
     struct Transfer: Identifiable {
-        let id = UUID()
+        let id: UUID
         let filename: String
         let expectedSize: Int64
         var receivedSize: Int64 = 0
@@ -20,6 +20,14 @@ class FileTransferManager: ObservableObject {
         var progress: Double {
             guard expectedSize > 0 else { return 0 }
             return Double(receivedSize) / Double(expectedSize)
+        }
+
+        init(id: UUID = UUID(), filename: String, expectedSize: Int64, receivedSize: Int64 = 0, isCancelled: Bool = false) {
+            self.id = id
+            self.filename = filename
+            self.expectedSize = expectedSize
+            self.receivedSize = receivedSize
+            self.isCancelled = isCancelled
         }
     }
     
@@ -33,7 +41,7 @@ class FileTransferManager: ObservableObject {
     private var activeWatchdogs: [UUID: DispatchWorkItem] = [:]
     private let transferQueue = DispatchQueue(label: "com.gp.AirPaste.transferQueue", qos: .userInitiated)
     
-    private var saveDirectory: URL {
+    public var saveDirectory: URL {
         if let bookmarkedUrl = BookmarkManager.shared.restoreBookmark() {
             if !FileManager.default.fileExists(atPath: bookmarkedUrl.path) {
                 try? FileManager.default.createDirectory(at: bookmarkedUrl, withIntermediateDirectories: true)
@@ -258,6 +266,53 @@ class FileTransferManager: ObservableObject {
                     self.activeTransfers.remove(at: index)
                     self.showNotification(title: "Передача отменена", body: reason ?? filename)
                 }
+            }
+            Task {
+                await FileTransferResumeTracker.shared.cancelTransfer(transferId: id)
+            }
+        }
+    }
+
+    // MARK: - AirWire v3 Transfer Lifecycle
+
+    func registerAirWireTransfer(id: UUID, filename: String, expectedSize: Int64) {
+        DispatchQueue.main.async {
+            if !self.activeTransfers.contains(where: { $0.id == id }) {
+                let transfer = Transfer(id: id, filename: filename, expectedSize: expectedSize)
+                self.activeTransfers.append(transfer)
+                NotificationCenter.default.post(name: .transferDidStart, object: nil)
+                let formattedSize = ByteCountFormatter.string(fromByteCount: expectedSize, countStyle: .file)
+                self.showNotification(title: "Прием файла...", body: "\(filename) (\(formattedSize))")
+            }
+        }
+    }
+
+    func updateAirWireProgress(id: UUID, receivedSize: Int64) {
+        let now = Date()
+        let lastUpdate = self.lastUIUpdate[id] ?? .distantPast
+        let expected = self.activeTransfers.first(where: { $0.id == id })?.expectedSize ?? 0
+        if now.timeIntervalSince(lastUpdate) >= 0.1 || (expected > 0 && receivedSize >= expected) {
+            self.lastUIUpdate[id] = now
+            DispatchQueue.main.async {
+                if let index = self.activeTransfers.firstIndex(where: { $0.id == id }) {
+                    self.activeTransfers[index].receivedSize = receivedSize
+                }
+            }
+        }
+    }
+
+    func completeAirWireTransfer(id: UUID, success: Bool, finalURL: URL?, fileName: String) {
+        self.lastUIUpdate.removeValue(forKey: id)
+        DispatchQueue.main.async {
+            self.activeTransfers.removeAll { $0.id == id || $0.filename == fileName }
+            if success, let url = finalURL {
+                NotificationCenter.default.post(
+                    name: .didUpdateClipboardHistory,
+                    object: HistoryItem(text: "Файл: \(fileName)", fileURL: url)
+                )
+                self.showNotification(title: "Файл получен", body: fileName)
+            } else if !success {
+                self.showNotification(title: "Ошибка", body: "Передача файла \(fileName) прервана")
             }
         }
     }

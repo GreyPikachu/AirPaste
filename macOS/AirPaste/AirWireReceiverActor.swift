@@ -64,11 +64,14 @@ public actor AirWireReceiverActor {
 
         case StreamFrameParser.typeFileMeta:
             do {
-                try await FileTransferResumeTracker.shared.registerTransfer(
+                let (fileName, totalSize) = try await FileTransferResumeTracker.shared.registerTransfer(
                     header: header,
                     metaPayload: payload,
                     saveDirectory: saveDirectory
                 )
+                await MainActor.run {
+                    FileTransferManager.shared.registerAirWireTransfer(id: transferId, filename: fileName, expectedSize: Int64(totalSize))
+                }
                 return StreamFrameParser.buildControlFrame(
                     frameType: StreamFrameParser.typeAck,
                     transferId: transferId,
@@ -87,6 +90,9 @@ public actor AirWireReceiverActor {
 
             switch writeResult {
             case .writtenNeedMore(let ackByteOffset):
+                await MainActor.run {
+                    FileTransferManager.shared.updateAirWireProgress(id: transferId, receivedSize: Int64(ackByteOffset))
+                }
                 return StreamFrameParser.buildControlFrame(
                     frameType: StreamFrameParser.typeAck,
                     transferId: transferId,
@@ -102,14 +108,8 @@ public actor AirWireReceiverActor {
                 )
 
             case .completed(let success, let finalURL, let fileName):
-                if success, let url = finalURL {
-                    await MainActor.run {
-                        FileTransferManager.shared.activeTransfers.removeAll { $0.filename == fileName }
-                        NotificationCenter.default.post(
-                            name: .didUpdateClipboardHistory,
-                            object: HistoryItem(text: "Файл: \(fileName)", fileURL: url)
-                        )
-                    }
+                await MainActor.run {
+                    FileTransferManager.shared.completeAirWireTransfer(id: transferId, success: success, finalURL: finalURL, fileName: fileName)
                 }
                 let statusByte = Data([success ? 0x01 : 0x00])
                 return StreamFrameParser.buildControlFrame(

@@ -38,9 +38,9 @@ class ResumableOutboxEngine(
 ) {
     companion object {
         private const val TAG = "ResumableOutbox"
-        const val MAX_IN_FLIGHT_BYTES = 512L * 1024L // 512 КБ
+        const val MAX_IN_FLIGHT_BYTES = 1024L * 1024L // 1 МБ (16 кредитов по 64 КБ)
         const val CHUNK_SIZE = AirWireCodec.MAX_CHUNK_SIZE // 64 КБ
-        const val MAX_IN_FLIGHT_CREDITS = (MAX_IN_FLIGHT_BYTES / CHUNK_SIZE).toInt() // 8 кредитов
+        const val MAX_IN_FLIGHT_CREDITS = (MAX_IN_FLIGHT_BYTES / CHUNK_SIZE).toInt() // 16 кредитов
         const val STAGGERED_HAPPY_EYEBALLS_MS = 120L // Таймаут перед подключением резервных каналов
     }
 

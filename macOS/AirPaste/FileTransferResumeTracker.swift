@@ -48,14 +48,13 @@ public actor FileTransferResumeTracker {
     }
 
     /// Регистрирует сессию входящего файла при получении кадра TYPE_FILE_META (0x05).
+    @discardableResult
     public func registerTransfer(
         header: AirWireHeader,
         metaPayload: Data,
         saveDirectory: URL
-    ) throws {
+    ) throws -> (fileName: String, totalSize: UInt64) {
         let transferId = header.transferId
-        if completedTransfers[transferId] == true { return }
-        if activeStates[transferId] != nil { return }
 
         // Парсинг JSON метаданных: {"name":"...", "size":12345, "sha256":"..."}
         var fileName = "airpaste_file_\(transferId.uuidString.prefix(8))"
@@ -73,6 +72,13 @@ public actor FileTransferResumeTracker {
                 totalSize = sizeNum.uint64Value
             }
             expectedHash = json["sha256"] as? String
+        }
+
+        if completedTransfers[transferId] == true {
+            return (fileName, totalSize)
+        }
+        if let existing = activeStates[transferId] {
+            return (existing.fileName, existing.totalSize)
         }
 
         // Создаем временный файл .airpaste_staging
@@ -100,6 +106,7 @@ public actor FileTransferResumeTracker {
         )
 
         logger.info("Registered file transfer session: \(fileName) (\(totalSize) bytes, id: \(transferId))")
+        return (fileName, totalSize)
     }
 
     /// Записывает чанк 64 КБ на диск и обновляет потоковый хэш со срезом перехлеста (dropFirst).

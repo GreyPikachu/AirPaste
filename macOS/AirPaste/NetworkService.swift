@@ -153,9 +153,7 @@ class NetworkService: ObservableObject {
                 self.logger.info("Decoded AirWire v3 frame over LAN: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count)B")
 
                 Task {
-                    let saveDir = BookmarkManager.shared.restoreBookmark() ??
-                        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
-                        URL(fileURLWithPath: NSTemporaryDirectory())
+                    let saveDir = FileTransferManager.shared.saveDirectory
 
                     if let controlFrame = await AirWireReceiverActor.shared.processIncomingFrame(
                         header: header,

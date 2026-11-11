@@ -296,9 +296,7 @@ class CustomServerRelay: ObservableObject {
             logger.info("Received AirWire v3 frame via relay: type=\(header.frameType), transferId=\(header.transferId), size=\(decryptedPayload.count) bytes")
 
             Task {
-                let saveDir = BookmarkManager.shared.restoreBookmark() ??
-                    FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ??
-                    URL(fileURLWithPath: NSTemporaryDirectory())
+                let saveDir = FileTransferManager.shared.saveDirectory
 
                 if let controlFrame = await AirWireReceiverActor.shared.processIncomingFrame(
                     header: header,

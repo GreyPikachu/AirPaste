@@ -36,33 +36,79 @@ class ShareActivity : Activity() {
         val action = intent.action
         val type = intent.type
 
+        Log.i(TAG, "handleIntent: action=$action, type=$type, data=${intent.data}, clipItemCount=${intent.clipData?.itemCount ?: 0}")
+
         if (Intent.ACTION_SEND == action && type != null) {
             if ("text/plain" == type) {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (sharedText != null) {
                     sendToService(text = sharedText)
+                    return
                 }
-            } else {
-                val imageUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            }
+
+            // 1. Try to extract from Intent.EXTRA_STREAM
+            val streamUri = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 }
-                if (imageUri != null) {
-                    sendToService(uris = arrayListOf(imageUri.toString()))
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to extract EXTRA_STREAM as Uri: ${e.message}")
+                null
+            }
+
+            // 2. If null, fallback to intent.clipData (crucial for Sound Recorder, Gallery, Files)
+            val clipUri = if (streamUri == null && intent.clipData != null && intent.clipData!!.itemCount > 0) {
+                intent.clipData!!.getItemAt(0)?.uri
+            } else null
+
+            // 3. Fallback to intent.data
+            val targetUri = streamUri ?: clipUri ?: intent.data
+
+            if (targetUri != null) {
+                Log.i(TAG, "Extracted share target URI: $targetUri (fromStream=${streamUri != null}, fromClip=${clipUri != null})")
+                sendToService(uris = arrayListOf(targetUri.toString()))
+            } else {
+                val textFallback = intent.getStringExtra(Intent.EXTRA_TEXT)
+                if (textFallback != null) {
+                    sendToService(text = textFallback)
+                } else {
+                    Log.w(TAG, "No valid URI or text payload found in ACTION_SEND intent")
                 }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE == action && type != null) {
-            val imageUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            val resolvedUris = ArrayList<String>()
+
+            try {
+                val streamUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (streamUris != null) {
+                    resolvedUris.addAll(streamUris.map { it.toString() })
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to extract EXTRA_STREAM list: ${e.message}")
             }
-            if (imageUris != null) {
-                val uriStrings = imageUris.map { it.toString() }
-                sendToService(uris = ArrayList(uriStrings))
+
+            // Fallback to ClipData items
+            if (resolvedUris.isEmpty() && intent.clipData != null) {
+                val clip = intent.clipData!!
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { resolvedUris.add(it.toString()) }
+                }
+            }
+
+            if (resolvedUris.isNotEmpty()) {
+                Log.i(TAG, "Extracted ${resolvedUris.size} URIs from ACTION_SEND_MULTIPLE")
+                sendToService(uris = resolvedUris)
+            } else {
+                Log.w(TAG, "No URIs found in ACTION_SEND_MULTIPLE intent")
             }
         }
     }
@@ -74,22 +120,44 @@ class ShareActivity : Activity() {
             if (uris != null && uris.isNotEmpty()) {
                 putStringArrayListExtra(EXTRA_URIS, uris)
                 
-                val clipData = android.content.ClipData.newRawUri("SharedMedia", Uri.parse(uris[0]))
-                for (i in 1 until uris.size) {
-                    clipData.addItem(android.content.ClipData.Item(Uri.parse(uris[i])))
+                try {
+                    val clipData = android.content.ClipData.newRawUri("SharedMedia", Uri.parse(uris[0]))
+                    for (i in 1 until uris.size) {
+                        clipData.addItem(android.content.ClipData.Item(Uri.parse(uris[i])))
+                    }
+                    this.clipData = clipData
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to build ClipData with grant flags: ${e.message}")
                 }
-                this.clipData = clipData
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
         
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            Log.i(TAG, "Successfully started SentinelService with shared data (uris=${uris?.size}, hasText=${text != null})")
+            Toast.makeText(this, "Отправка через AirPaste...", Toast.LENGTH_SHORT).show()
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SecurityException starting service with grant flags: ${e.message}. Retrying without flags...")
+            try {
+                serviceIntent.flags = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                Toast.makeText(this, "Отправка через AirPaste...", Toast.LENGTH_SHORT).show()
+            } catch (e2: Exception) {
+                Log.e(TAG, "Fatal failure starting SentinelService: ${e2.message}", e2)
+                Toast.makeText(this, "Ошибка доступа к файлу", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start SentinelService: ${e.message}", e)
+            Toast.makeText(this, "Ошибка отправки: ${e.message}", Toast.LENGTH_LONG).show()
         }
-        
-        Log.i(TAG, "Started SentinelService with shared data")
-        Toast.makeText(this, "Отправка через AirPaste...", Toast.LENGTH_SHORT).show()
     }
 }

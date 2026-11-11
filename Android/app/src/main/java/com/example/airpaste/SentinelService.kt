@@ -304,8 +304,8 @@ class SentinelService : Service() {
     // ======== Send data ========
 
     private fun getTargetHostAndPort(): Pair<String?, Int?> {
-        val host = directIp ?: discoveredHost
-        val port = directPort ?: discoveredPort
+        val host = discoveredHost ?: directIp
+        val port = discoveredPort ?: directPort
         return Pair(host, port)
     }
 
@@ -423,14 +423,19 @@ class SentinelService : Service() {
                 name = file.name
                 size = file.length()
             } else {
-                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                        if (nameIndex != -1) name = cursor.getString(nameIndex) ?: "file"
-                        if (sizeIndex != -1) size = cursor.getLong(sizeIndex)
+                try {
+                    contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                            val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                            if (nameIndex != -1) name = cursor.getString(nameIndex) ?: "file"
+                            if (sizeIndex != -1) size = cursor.getLong(sizeIndex)
+                        }
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "ContentResolver.query failed for uri=$uri: ${e.message}")
                 }
+
                 if (size <= 0) {
                     try {
                         contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
@@ -445,6 +450,18 @@ class SentinelService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to get file info", e)
         }
+
+        // Deduce extension if missing
+        if (!name.contains(".")) {
+            val mime = getMimeType(uri)
+            if (!mime.isNullOrEmpty()) {
+                val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                if (!ext.isNullOrEmpty()) {
+                    name = "$name.$ext"
+                }
+            }
+        }
+
         return Pair(name, size)
     }
 
