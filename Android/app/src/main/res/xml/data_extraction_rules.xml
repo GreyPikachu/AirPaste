@@ -1,19 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
+   Data extraction rules for Android 12 (API 31) and higher.
    See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+
+   Pairing material must never leave the device through cloud backup or
+   device-to-device transfer:
+   - airpaste_crypto.xml: legacy plaintext AES master key, migrated on launch.
+   - airpaste_crypto_secure.xml: Keystore-backed encrypted pairing secrets.
+   - airpaste_prefs.xml: relay auth token and connection settings.
+
+   `android:allowBackup="false"` alone is not sufficient here: on some Android
+   12+ devices it disables cloud backup but not D2D transfer, and a missing
+   <device-transfer> section enables that mode for all app data.
+
+   The device-transfer exclusions are therefore the effective D2D protection;
+   the cloud-backup exclusions are defense in depth if backup is re-enabled.
+
+   Android backup rules cannot target individual SharedPreferences keys, so
+   excluding airpaste_prefs.xml also skips its non-secret settings.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="airpaste_crypto.xml" />
+        <exclude domain="sharedpref" path="airpaste_crypto_secure.xml" />
+        <exclude domain="sharedpref" path="airpaste_prefs.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="airpaste_crypto.xml" />
+        <exclude domain="sharedpref" path="airpaste_crypto_secure.xml" />
+        <exclude domain="sharedpref" path="airpaste_prefs.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

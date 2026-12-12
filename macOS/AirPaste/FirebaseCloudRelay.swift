@@ -11,6 +11,7 @@ class FirebaseCloudRelay {
     private var listenerRegistration: ListenerRegistration?
     private var roomId: String?
     private var onDataReceived: ((UInt8, Data) -> Void)?
+    private var startGeneration = 0
     
     private var lastProcessedTimestamp: Int64 {
         get { Int64(UserDefaults.standard.double(forKey: "cloudRelayLastTimestamp_\(roomId ?? "")")) }
@@ -63,22 +64,91 @@ class FirebaseCloudRelay {
             self.logger.info("Cloud Relay is disabled or not configured. Idle.")
             return
         }
-        
+
+        listenerRegistration?.remove()
+        listenerRegistration = nil
+        startGeneration += 1
+        let generation = startGeneration
+
         self.db = Firestore.firestore()
         
         // Calculate roomId: SHA-256 of the symmetric key
         let keyData = sharedSecret.withUnsafeBytes { Data(Array($0)) }
         let hash = SHA256.hash(data: keyData)
         self.roomId = hash.compactMap { String(format: "%02x", $0) }.joined().prefix(32).description
-        
+
         self.logger.info("Listening to Cloud Relay room: \(self.roomId!)")
-        self.listenToRelay()
+
+        ensureAnonymousAuth { [weak self] result in
+            guard let self = self, self.startGeneration == generation else { return }
+
+            switch result {
+            case .failure(let error):
+                self.logger.error("Cloud Relay authentication failed: \(error.localizedDescription). Enable Authentication → Anonymous in Firebase Console.")
+            case .success(let uid):
+                self.ensureRoomMembership(uid: uid) { [weak self] error in
+                    guard let self = self, self.startGeneration == generation else { return }
+                    if let error = error {
+                        self.logger.error("Cloud Relay room membership failed: \(error.localizedDescription). Deploy the secure Firestore rules.")
+                        return
+                    }
+                    self.listenToRelay()
+                }
+            }
+        }
     }
     
     func stop() {
+        startGeneration += 1
         listenerRegistration?.remove()
         listenerRegistration = nil
+        db = nil
         logger.info("Stopped listening to Cloud Relay")
+    }
+
+    private func ensureAnonymousAuth(completion: @escaping (Result<String, Error>) -> Void) {
+        if let uid = Auth.auth().currentUser?.uid {
+            completion(.success(uid))
+            return
+        }
+
+        Auth.auth().signInAnonymously { result, error in
+            if let error = error {
+                completion(.failure(error))
+                return
+            }
+            guard let uid = result?.user.uid else {
+                let error = NSError(
+                    domain: "AirPaste.FirebaseCloudRelay",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Anonymous Firebase Auth returned no user"]
+                )
+                completion(.failure(error))
+                return
+            }
+            self.logger.info("Firebase anonymous authentication ready")
+            completion(.success(uid))
+        }
+    }
+
+    private func ensureRoomMembership(uid: String, completion: @escaping (Error?) -> Void) {
+        guard let db = db, let roomId = roomId else {
+            completion(NSError(
+                domain: "AirPaste.FirebaseCloudRelay",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Cloud Relay room is not initialized"]
+            ))
+            return
+        }
+
+        db.collection("users").document(uid).collection("rooms").document(roomId)
+            .setData([
+                "roomId": roomId,
+                "ownerUid": uid,
+                "updatedAt": FieldValue.serverTimestamp()
+            ], merge: true) { error in
+                completion(error)
+            }
     }
     
     private func handleConfigChanged() {
@@ -145,6 +215,11 @@ class FirebaseCloudRelay {
                     self.logger.error("Failed to parse document fields: type=\(data["type"] != nil), data=\(data["data"] != nil), sender=\(data["sender"] != nil)")
                     return
                 }
+
+                guard base64Data.utf8.count <= FirestorePayloadLimits.maxBase64FieldBytes else {
+                    self.logger.error("Rejecting Cloud Relay document: Base64 field exceeds Firestore payload limit")
+                    return
+                }
                 
                 guard sender == "android" else {
                     self.logger.info("Ignoring message from sender: \(sender)")
@@ -180,6 +255,11 @@ class FirebaseCloudRelay {
                 // Decode base64
                 guard let payload = Data(base64Encoded: base64Data) else {
                     self.logger.error("Failed to decode base64 from Firestore")
+                    return
+                }
+
+                guard FirestorePayloadLimits.acceptsRawPayload(payload.count) else {
+                    self.logger.error("Rejecting Cloud Relay payload: \(payload.count) raw bytes expand past the Firestore document limit")
                     return
                 }
                 

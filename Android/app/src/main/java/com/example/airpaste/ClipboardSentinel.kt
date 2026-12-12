@@ -17,27 +17,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /*
  * ====================================================================================================
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * !!! КРИТИЧЕСКИ ВАЖНО ДЛЯ РАБОТЫ СИНХРОНИЗАЦИИ ТЕКСТА НА ANDROID 10, 11, 12, 13, 14, 15+ !!!!!!!!!!!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * !!! НИ В КОЕМ СЛУЧАЕ НЕ УДАЛЯТЬ ЭТОТ КОД, НЕ УДАЛЯТЬ TRIGGER_RECEIVER И LOGCAT_WATCHER!          !!!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * 
- * ПОЧЕМУ ЭТОТ КЛАСС УСТРОЕН ИМЕННО ТАК:
- * 1. Начиная с Android 10 фоновым службам системно ЗАПРЕЩЕНО читать буфер обмена (SecurityException).
- * 2. Обычный слушатель OnPrimaryClipChangedListener НЕ ВЫЗЫВАЕТСЯ из фона при копировании в других приложениях.
- * 3. Единственный 100% надежный способ перехвата:
- *    - Приманочный OnPrimaryClipChangedListener провоцирует ClipboardService на проверку прав.
- *    - ClipboardService выводит в системный буфер: "Denying clipboard access to com.example.airpaste".
- *    - LogcatWatcher (используя выданный android.permission.READ_LOGS) перехватывает этот отказ
- *      и отправляет широковещательный интент ACTION_TRIGGER_READER сюда, в ClipboardSentinel.
- *    - ClipboardSentinel (являясь AccessibilityService с системными привилегиями) легитимно запускает
- *      прозрачную ClipboardReaderActivity в обход ограничений Background Activity Launch (BAL).
- *    - ClipboardReaderActivity получает фокус на 30 мс, считывает текст и передает его в SentinelService.
- *    - SentinelService доставляет текст на Mac через AirWire v3!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
- * !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ * СИНХРОНИЗАЦИЯ ТЕКСТА НА ANDROID 10+ ЧЕРЕЗ ACCESSIBILITY SERVICE
+ * ====================================================================================================
+ * Начиная с Android 10 фоновым службам системно запрещено свободно читать буфер обмена.
+ * Рабочий путь использует только AccessibilityService, без мониторинга системного лога
+ * и дополнительных разрешений:
+ * 1. ClipboardSentinel (AccessibilityService) слушает AccessibilityEvent о нажатиях,
+ *    контекстных меню и уведомлениях и распознаёт действия копирования.
+ * 2. После короткой задержки он запускает прозрачную ClipboardReaderActivity.
+ * 3. ClipboardReaderActivity получает фокус окна, читает ClipboardManager и отправляет
+ *    ACTION_CLIPBOARD_DATA в SentinelService.
+ * 4. SentinelService доставляет текст на Mac через AirWire.
+ *
+ * Дополнительно OnPrimaryClipChangedListener (bait) обрабатывает копирование внутри
+ * самого приложения, а ACTION_TRIGGER_READER — внутренний триггер от SentinelService.
+ * Внешнего мониторинга системного лога нет.
  * ====================================================================================================
  */
 class ClipboardSentinel : AccessibilityService() {
@@ -60,7 +54,7 @@ class ClipboardSentinel : AccessibilityService() {
     private val triggerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_TRIGGER_READER) {
-                Log.i(TAG, ">>> ACTION_TRIGGER_READER received from LogcatWatcher! Launching reader... <<<")
+                Log.i(TAG, ">>> ACTION_TRIGGER_READER received from internal trigger! Launching reader... <<<")
                 launchReader()
             }
         }
@@ -74,8 +68,8 @@ class ClipboardSentinel : AccessibilityService() {
         // Гарантируем, что SentinelService жив
         ensureSentinelServiceAlive()
 
-        // Регистрируем приманочный слушатель (Bait Listener).
-        // Именно его наличие заставляет ClipboardService проверять доступ и логировать отказ в logcat -b system!
+        // Регистрируем слушатель для копирования внутри самого приложения (Bait Listener).
+        // В фоне копирования из других приложений обрабатываются через AccessibilityEvent выше.
         baitClipListener = ClipboardManager.OnPrimaryClipChangedListener {
             Log.d(TAG, "Bait clipListener triggered directly (if in-app)")
             launchReader()
@@ -87,7 +81,7 @@ class ClipboardSentinel : AccessibilityService() {
             Log.w(TAG, "Failed to register bait clip listener: ${e.message}")
         }
 
-        // Регистрируем приёмник триггеров от LogcatWatcher
+        // Регистрируем приёмник внутренних триггеров от SentinelService.
         val filter = IntentFilter(ACTION_TRIGGER_READER)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(triggerReceiver, filter, Context.RECEIVER_NOT_EXPORTED)

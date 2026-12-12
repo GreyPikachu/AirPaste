@@ -1,6 +1,7 @@
 package com.example.airpaste
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -12,6 +13,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
@@ -19,7 +21,9 @@ import com.example.airpaste.transport.AirWireCodec
 
 /**
  * High-performance OkHttp WebSocket client for AirPaste custom relay daemon (TASK-034).
- * Connects to private Go relay server (e.g. ws://45.91.248.78:8765/ws).
+ * Connects to a private Go relay server over WSS in production
+ * (e.g. wss://relay.example.com/ws). There is no built-in default endpoint:
+ * the user must configure one explicitly.
  * Implements [DataRelay] for seamless cascade fallback in [SentinelService].
  */
 class CustomServerRelay(
@@ -34,7 +38,64 @@ class CustomServerRelay(
         const val KEY_CUSTOM_RELAY_URL = "custom_relay_url"
         const val KEY_CUSTOM_RELAY_TOKEN = "custom_relay_token"
         const val KEY_LOSSLESS_MEDIA_ENABLED = "lossless_media_enabled"
-        const val DEFAULT_SERVER_URL = "ws://45.91.248.78:8765"
+
+        /**
+         * Empty on purpose: a relay must be configured explicitly. Release
+         * builds additionally reject cleartext `ws://` endpoints; use `wss://`.
+         */
+        const val DEFAULT_SERVER_URL = ""
+
+        data class RelayUrlValidation(val url: String?, val error: String?) {
+            val isValid: Boolean get() = url != null
+        }
+
+        /**
+         * Normalizes an explicit relay endpoint. A bare host is upgraded to
+         * WSS; cleartext `ws://` is only accepted when [allowCleartext] is true
+         * (debug builds). Raw LAN TCP sockets are unaffected by this policy.
+         */
+        fun normalizeRelayUrl(
+            raw: String,
+            allowCleartext: Boolean
+        ): RelayUrlValidation {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                return RelayUrlValidation(null, "Укажите адрес сервера ретрансляции")
+            }
+
+            val lowercased = trimmed.lowercase()
+            val candidate = when {
+                lowercased.startsWith("ws://") || lowercased.startsWith("wss://") -> trimmed
+                trimmed.contains("://") ->
+                    return RelayUrlValidation(null, "Поддерживаются только адреса ws:// и wss://")
+                else -> "wss://$trimmed"
+            }
+
+            val uri = try {
+                URI(candidate)
+            } catch (e: Exception) {
+                return RelayUrlValidation(null, "Некорректный формат адреса сервера")
+            }
+
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "ws" && scheme != "wss") {
+                return RelayUrlValidation(null, "Поддерживаются только адреса ws:// и wss://")
+            }
+            if (uri.host.isNullOrEmpty()) {
+                return RelayUrlValidation(null, "Некорректный формат адреса сервера")
+            }
+            if (uri.rawQuery != null || uri.rawFragment != null) {
+                return RelayUrlValidation(null, "Адрес сервера не должен содержать query или fragment")
+            }
+            if (scheme == "ws" && !allowCleartext) {
+                return RelayUrlValidation(
+                    null,
+                    "Небезопасный ws:// запрещён. Используйте wss:// или debug-сборку для локальной разработки."
+                )
+            }
+
+            return RelayUrlValidation(candidate.trimEnd('/'), null)
+        }
 
         /**
          * Standalone diagnostic test probe to verify reachability and latency of a custom relay server.
@@ -43,21 +104,19 @@ class CustomServerRelay(
         fun testConnection(
             urlStr: String,
             token: String,
+            // The settings UI reuses this probe for local debug relays. The
+            // actual connection path (and the release network security config)
+            // still rejects cleartext in production builds.
+            allowCleartext: Boolean = true,
             onResult: (Boolean, Int?, String) -> Unit
         ) {
-            val trimmedUrl = urlStr.trim()
-            if (trimmedUrl.isEmpty()) {
-                onResult(false, null, "Укажите адрес сервера ретрансляции")
+            val validation = normalizeRelayUrl(urlStr, allowCleartext)
+            if (!validation.isValid) {
+                onResult(false, null, validation.error ?: "Некорректный адрес сервера")
                 return
             }
 
-            var baseStr = trimmedUrl
-            if (!baseStr.startsWith("ws://") && !baseStr.startsWith("wss://")) {
-                baseStr = "ws://$baseStr"
-            }
-            if (baseStr.endsWith("/")) {
-                baseStr = baseStr.dropLast(1)
-            }
+            val baseStr = validation.url!!
 
             val tokenParam = if (token.trim().isNotEmpty()) "&token=${token.trim()}" else ""
             val fullUrl = "$baseStr/ws?room=__probe__&role=android$tokenParam"
@@ -130,6 +189,8 @@ class CustomServerRelay(
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
+    private val allowCleartextRelay =
+        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     @Volatile
     var isConnected: Boolean = false
@@ -143,7 +204,7 @@ class CustomServerRelay(
         get() = prefs.getBoolean(KEY_CUSTOM_RELAY_ENABLED, false)
 
     val serverUrl: String
-        get() = prefs.getString(KEY_CUSTOM_RELAY_URL, DEFAULT_SERVER_URL)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_SERVER_URL
+        get() = prefs.getString(KEY_CUSTOM_RELAY_URL, DEFAULT_SERVER_URL)?.trim() ?: DEFAULT_SERVER_URL
 
     val authToken: String
         get() = prefs.getString(KEY_CUSTOM_RELAY_TOKEN, "")?.trim() ?: ""
@@ -190,6 +251,13 @@ class CustomServerRelay(
 
         if (!isEnabled) {
             Log.i(TAG, "CustomServerRelay is disabled in preferences. Standing by.")
+            stop()
+            return
+        }
+
+        val validation = normalizeRelayUrl(serverUrl, allowCleartextRelay)
+        if (!validation.isValid) {
+            Log.e(TAG, "Custom relay enabled without a valid endpoint: ${validation.error}")
             stop()
             return
         }
@@ -270,13 +338,13 @@ class CustomServerRelay(
             oldWs?.cancel()
         } catch (ignored: Exception) {}
 
-        var baseStr = serverUrl
-        if (!baseStr.startsWith("ws://") && !baseStr.startsWith("wss://")) {
-            baseStr = "ws://$baseStr"
+        val validation = normalizeRelayUrl(serverUrl, allowCleartextRelay)
+        if (!validation.isValid) {
+            Log.e(TAG, "Invalid custom relay URL: ${validation.error}")
+            stop()
+            return
         }
-        if (baseStr.endsWith("/")) {
-            baseStr = baseStr.dropLast(1)
-        }
+        val baseStr = validation.url!!
 
         val tokenParam = if (authToken.isNotEmpty()) "&token=$authToken" else ""
         val url = "$baseStr/ws?room=$roomId&role=android$tokenParam"

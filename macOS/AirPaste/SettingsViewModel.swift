@@ -96,7 +96,7 @@ class SettingsViewModel: ObservableObject {
         
         self.isCustomRelayEnabled = UserDefaults.standard.bool(forKey: CustomServerRelay.enabledKey)
         let savedCustomUrl = UserDefaults.standard.string(forKey: CustomServerRelay.urlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.customRelayUrl = savedCustomUrl.isEmpty ? "ws://45.91.248.78:8765" : savedCustomUrl
+        self.customRelayUrl = savedCustomUrl
         self.customRelayToken = UserDefaults.standard.string(forKey: CustomServerRelay.tokenKey) ?? ""
         self.isLosslessMediaEnabled = UserDefaults.standard.bool(forKey: CustomServerRelay.losslessMediaKey)
         
@@ -187,12 +187,12 @@ class SettingsViewModel: ObservableObject {
         self.isDebugLogging = false
         
         self.isCustomRelayEnabled = false
-        self.customRelayUrl = "ws://45.91.248.78:8765"
+        self.customRelayUrl = ""
         self.customRelayToken = ""
         self.isLosslessMediaEnabled = false
         
         UserDefaults.standard.set(false, forKey: CustomServerRelay.enabledKey)
-        UserDefaults.standard.set("ws://45.91.248.78:8765", forKey: CustomServerRelay.urlKey)
+        UserDefaults.standard.set("", forKey: CustomServerRelay.urlKey)
         UserDefaults.standard.set("", forKey: CustomServerRelay.tokenKey)
         UserDefaults.standard.set(false, forKey: CustomServerRelay.losslessMediaKey)
         

@@ -6,7 +6,10 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=/usr/local/bin
-ExecStart=/usr/local/bin/airpaste-relay -port :8765
+# The relay refuses to start without a token. Create this file with mode 0600
+# (or set RELAY_AUTH_TOKEN / RELAY_AUTH_TOKEN_FILE) before starting the unit.
+# -allowed-origins is an explicit allowlist; never use "*".
+ExecStart=/usr/local/bin/airpaste-relay -bind 127.0.0.1 -port :8765 -token-file /etc/airpaste/relay-token -allowed-origins relay.example.com
 Restart=always
 RestartSec=5s
 

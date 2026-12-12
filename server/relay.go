@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -28,18 +30,32 @@ var bufPool = sync.Pool{
 
 // Hub manages active relay rooms and global authentication.
 type Hub struct {
-	mu        sync.RWMutex
-	rooms     map[string]*Room
-	authToken string
-	startTime time.Time
+	mu             sync.RWMutex
+	rooms          map[string]*Room
+	authToken      string
+	allowedOrigins []string
+	startTime      time.Time
 }
 
 // NewHub initializes an AirPaste Relay Hub.
-func NewHub(authToken string) *Hub {
+// allowedOrigins is an explicit host allowlist for browser Origin headers.
+// An empty allowlist rejects every cross-origin request.
+func NewHub(authToken string, allowedOrigins ...string) *Hub {
+	origins := make([]string, 0, len(allowedOrigins))
+	for _, origin := range allowedOrigins {
+		origin = strings.TrimSpace(origin)
+		// A bare "*" would disable the allowlist. Startup validation rejects it;
+		// ignore it here as defense in depth for direct Hub construction.
+		if origin == "" || origin == "*" {
+			continue
+		}
+		origins = append(origins, origin)
+	}
 	return &Hub{
-		rooms:     make(map[string]*Room),
-		authToken: strings.TrimSpace(authToken),
-		startTime: time.Now(),
+		rooms:          make(map[string]*Room),
+		authToken:      strings.TrimSpace(authToken),
+		allowedOrigins: origins,
+		startTime:      time.Now(),
 	}
 }
 
@@ -48,6 +64,12 @@ type Room struct {
 	id    string
 	mu    sync.RWMutex
 	peers map[string]*Client // key: role ("android", "macos")
+
+	// presenceMu serializes presence notifications for this room. Membership
+	// changes can happen concurrently, but each notification is re-validated
+	// against the current peer snapshot before it is written so a stale event
+	// cannot overwrite a newer presence state.
+	presenceMu sync.Mutex
 }
 
 // Client represents a connected peer inside a room.
@@ -133,6 +155,57 @@ func (r *Room) getOtherPeerLocked(role string) *Client {
 	return nil
 }
 
+// notifyOnline announces a newly registered client and its snapshot peer.
+// The snapshot is validated under presenceMu so a superseded connection cannot
+// announce itself after its replacement has already become current.
+func (r *Room) notifyOnline(ctx context.Context, client, otherPeer *Client) {
+	r.presenceMu.Lock()
+	defer r.presenceMu.Unlock()
+
+	r.mu.RLock()
+	clientCurrent := r.peers[client.role] == client
+	otherCurrent := otherPeer != nil && r.peers[otherPeer.role] == otherPeer
+	r.mu.RUnlock()
+
+	if !clientCurrent || !otherCurrent {
+		return
+	}
+
+	_ = client.sendJSON(ctx, PresenceMessage{
+		Type:   "presence",
+		Peer:   otherPeer.role,
+		Status: "online",
+	})
+	_ = otherPeer.sendJSON(ctx, PresenceMessage{
+		Type:   "presence",
+		Peer:   client.role,
+		Status: "online",
+	})
+}
+
+// notifyOffline announces that a client left, but only if it was not replaced
+// in the meantime. The remaining peer snapshot is re-validated under
+// presenceMu before writing.
+func (r *Room) notifyOffline(ctx context.Context, client, remainingPeer *Client) {
+	r.presenceMu.Lock()
+	defer r.presenceMu.Unlock()
+
+	r.mu.RLock()
+	roleStillOccupied := r.peers[client.role] != nil
+	remainingCurrent := remainingPeer != nil && r.peers[remainingPeer.role] == remainingPeer
+	r.mu.RUnlock()
+
+	if roleStillOccupied || !remainingCurrent {
+		return
+	}
+
+	_ = remainingPeer.sendJSON(ctx, PresenceMessage{
+		Type:   "presence",
+		Peer:   client.role,
+		Status: "offline",
+	})
+}
+
 // register registers or replaces a client connection in the given room.
 func (h *Hub) register(roomID, role string, conn *websocket.Conn) (*Client, *Client, error) {
 	h.mu.Lock()
@@ -157,10 +230,14 @@ func (h *Hub) register(roomID, role string, conn *websocket.Conn) (*Client, *Cli
 	otherPeer := room.getOtherPeerLocked(role)
 	room.mu.Unlock()
 
-	// If client with same role already exists, close it cleanly outside room.mu lock to prevent deadlock
+	// If a client with the same role already exists, close it without blocking
+	// the replacement's init: CloseNow skips the 5s close handshake, and the
+	// goroutine keeps even its internal cleanup off the handshake path.
 	if hasOld && oldClient != nil {
 		slog.Warn("replacing existing peer with same role", "room", roomID, "role", role)
-		_ = oldClient.conn.Close(websocket.StatusPolicyViolation, "session superseded")
+		go func(conn *websocket.Conn) {
+			_ = conn.CloseNow()
+		}(oldClient.conn)
 	}
 
 	return client, otherPeer, nil
@@ -170,9 +247,13 @@ func (h *Hub) register(roomID, role string, conn *websocket.Conn) (*Client, *Cli
 func (h *Hub) unregister(client *Client) {
 	room := client.room
 	room.mu.Lock()
-	if current, ok := room.peers[client.role]; ok && current == client {
-		delete(room.peers, client.role)
+	current, ok := room.peers[client.role]
+	if !ok || current != client {
+		room.mu.Unlock()
+		return
 	}
+
+	delete(room.peers, client.role)
 	remainingPeer := room.getOtherPeerLocked(client.role)
 	isEmpty := len(room.peers) == 0
 	room.mu.Unlock()
@@ -180,18 +261,19 @@ func (h *Hub) unregister(client *Client) {
 	if remainingPeer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = remainingPeer.sendJSON(ctx, PresenceMessage{
-			Type:   "presence",
-			Peer:   client.role,
-			Status: "offline",
-		})
+		room.notifyOffline(ctx, client, remainingPeer)
 	}
 
 	if isEmpty {
 		h.mu.Lock()
-		if r, ok := h.rooms[room.id]; ok && len(r.peers) == 0 {
-			delete(h.rooms, room.id)
-			slog.Debug("evicted empty room", "room", room.id)
+		if r, ok := h.rooms[room.id]; ok && r == room {
+			room.mu.RLock()
+			stillEmpty := len(room.peers) == 0
+			room.mu.RUnlock()
+			if stillEmpty {
+				delete(h.rooms, room.id)
+				slog.Debug("evicted empty room", "room", room.id)
+			}
 		}
 		h.mu.Unlock()
 	}
@@ -200,7 +282,7 @@ func (h *Hub) unregister(client *Client) {
 // validateAuth performs constant-time comparison against configured token.
 func (h *Hub) validateAuth(r *http.Request) bool {
 	if h.authToken == "" {
-		return true // No token configured -> open access
+		return false // Fail closed: no configured token means no access.
 	}
 
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
@@ -216,6 +298,32 @@ func (h *Hub) validateAuth(r *http.Request) bool {
 	}
 
 	return subtle.ConstantTimeCompare([]byte(token), []byte(h.authToken)) == 1
+}
+
+// validateOrigin requires every browser Origin header to match the explicit
+// allowlist. Requests without an Origin header are allowed for native clients.
+func (h *Hub) validateOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(u.Host)
+
+	for _, pattern := range h.allowedOrigins {
+		matched, err := filepath.Match(strings.ToLower(pattern), originHost)
+		if err != nil {
+			continue
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 // HandleHealth returns server uptime and room count.
@@ -246,6 +354,11 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if !h.validateOrigin(r) {
+		slog.Warn("disallowed websocket origin", "origin", r.Header.Get("Origin"), "remote", r.RemoteAddr)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 
 	roomID := strings.TrimSpace(r.URL.Query().Get("room"))
 	if roomID == "" {
@@ -267,7 +380,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	// and compressed, saving CPU and ~300KB RAM per connection.
 	opts := &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
-		OriginPatterns:  []string{"*"},
+		OriginPatterns:  h.allowedOrigins,
 	}
 
 	conn, err := websocket.Accept(w, r, opts)
@@ -301,19 +414,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Presence exchange (strictly no emojis)
 	if otherPeer != nil {
-		// Tell new client that other peer is already online
-		_ = client.sendJSON(ctx, PresenceMessage{
-			Type:   "presence",
-			Peer:   otherPeer.role,
-			Status: "online",
-		})
-
-		// Notify other peer that new client has arrived
-		_ = otherPeer.sendJSON(ctx, PresenceMessage{
-			Type:   "presence",
-			Peer:   role,
-			Status: "online",
-		})
+		client.room.notifyOnline(ctx, client, otherPeer)
 	}
 
 	// 3. Message loop

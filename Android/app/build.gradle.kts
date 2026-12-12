@@ -16,8 +16,8 @@ android {
         applicationId = "com.example.airpaste"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -56,6 +56,7 @@ dependencies {
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.firestore)
     implementation(libs.firebase.auth)
+    implementation(libs.androidx.security.crypto)
     
     // WebRTC for P2P file transfer
     implementation("io.getstream:stream-webrtc-android:1.2.1")

@@ -4,7 +4,10 @@
 <dict>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
+		<!-- Remote relay traffic must use WSS. NSAllowsLocalNetworking keeps
+		     ws:// and HTTP debugging against local/LAN hosts possible without
+		     disabling App Transport Security for public destinations. -->
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 </dict>

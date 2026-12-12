@@ -3,8 +3,100 @@ import CryptoKit
 import OSLog
 import Combine
 
+/// Validates and normalizes a user-supplied custom relay endpoint.
+///
+/// Bare host names are upgraded to WSS. Cleartext `ws://` is accepted only by
+/// debug builds; release builds require WSS so relay traffic is never sent in
+/// clear text to a remote host.
+enum RelayEndpointPolicy {
+    enum ValidationError: Equatable {
+        case empty
+        case unsupportedScheme
+        case malformed
+        case queryOrFragmentNotAllowed
+        case cleartextNotAllowed
+
+        var message: String {
+            switch self {
+            case .empty:
+                return "Укажите адрес сервера ретрансляции"
+            case .unsupportedScheme:
+                return "Поддерживаются только адреса ws:// и wss://"
+            case .malformed:
+                return "Некорректный формат адреса сервера"
+            case .queryOrFragmentNotAllowed:
+                return "Адрес сервера не должен содержать query или fragment"
+            case .cleartextNotAllowed:
+                return "Небезопасный ws:// запрещён. Используйте wss:// или локальный debug-билд."
+            }
+        }
+    }
+
+    struct ValidationResult {
+        let normalizedURL: String?
+        let error: ValidationError?
+
+        var isValid: Bool { normalizedURL != nil }
+        var message: String { error?.message ?? "" }
+    }
+
+    static var allowsCleartext: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    static func normalize(_ raw: String) -> ValidationResult {
+        normalize(raw, allowCleartext: allowsCleartext)
+    }
+
+    static func normalize(_ raw: String, allowCleartext: Bool) -> ValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ValidationResult(normalizedURL: nil, error: .empty)
+        }
+
+        let lowercased = trimmed.lowercased()
+        let candidate: String
+        if lowercased.hasPrefix("ws://") || lowercased.hasPrefix("wss://") {
+            candidate = trimmed
+        } else if trimmed.contains("://") {
+            return ValidationResult(normalizedURL: nil, error: .unsupportedScheme)
+        } else {
+            // A bare host must never silently downgrade to cleartext.
+            candidate = "wss://" + trimmed
+        }
+
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "ws" || scheme == "wss",
+              let host = components.host,
+              !host.isEmpty else {
+            return ValidationResult(normalizedURL: nil, error: .malformed)
+        }
+
+        if components.query != nil || components.fragment != nil {
+            return ValidationResult(normalizedURL: nil, error: .queryOrFragmentNotAllowed)
+        }
+
+        if scheme == "ws" && !allowCleartext {
+            return ValidationResult(normalizedURL: nil, error: .cleartextNotAllowed)
+        }
+
+        var normalized = candidate
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return ValidationResult(normalizedURL: normalized, error: nil)
+    }
+}
+
 /// High-performance WebSocket client for AirPaste custom relay daemon (TASK-031).
-/// Connects to private Go relay server (e.g. ws://45.91.248.78:8765/ws).
+/// Connects to a private Go relay server over WSS in production
+/// (e.g. wss://relay.example.com/ws). There is no built-in default endpoint:
+/// the user must configure one explicitly.
 /// Handles presence events (peer online/offline) strictly without emojis and streams E2EE binary payloads.
 class CustomServerRelay: ObservableObject {
     static let shared = CustomServerRelay()
@@ -39,8 +131,8 @@ class CustomServerRelay: ObservableObject {
     }
     
     var serverUrl: String {
-        let saved = UserDefaults.standard.string(forKey: Self.urlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return saved.isEmpty ? "ws://45.91.248.78:8765" : saved
+        UserDefaults.standard.string(forKey: Self.urlKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
     
     var authToken: String {
@@ -80,6 +172,13 @@ class CustomServerRelay: ObservableObject {
         
         guard isEnabled else {
             logger.info("CustomServerRelay is disabled in settings. Idle.")
+            stop()
+            return
+        }
+
+        let validation = RelayEndpointPolicy.normalize(serverUrl)
+        guard validation.isValid else {
+            logger.error("Custom relay enabled without a valid endpoint: \(validation.message)")
             stop()
             return
         }
@@ -145,13 +244,11 @@ class CustomServerRelay: ObservableObject {
         let newSession = URLSession(configuration: config)
         self.session = newSession
         
-        // Build URL
-        var baseStr = serverUrl
-        if !baseStr.hasPrefix("ws://") && !baseStr.hasPrefix("wss://") {
-            baseStr = "ws://" + baseStr
-        }
-        if baseStr.hasSuffix("/") {
-            baseStr = String(baseStr.dropLast())
+        let validation = RelayEndpointPolicy.normalize(serverUrl)
+        guard let baseStr = validation.normalizedURL else {
+            logger.error("Invalid custom relay URL: \(validation.message)")
+            stop()
+            return
         }
         
         var queryItems = [
@@ -408,17 +505,9 @@ class CustomServerRelay: ObservableObject {
     /// Tests connection to a custom relay server without interrupting active runtime sessions.
     /// Opens an ephemeral WebSocket probe task to the target URL, verifies handshake and ping RTT.
     static func testConnection(urlStr: String, token: String) async -> (success: Bool, latencyMs: Int?, message: String) {
-        let trimmedUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedUrl.isEmpty {
-            return (false, nil, "Укажите адрес сервера ретрансляции")
-        }
-        
-        var baseStr = trimmedUrl
-        if !baseStr.hasPrefix("ws://") && !baseStr.hasPrefix("wss://") {
-            baseStr = "ws://" + baseStr
-        }
-        if baseStr.hasSuffix("/") {
-            baseStr = String(baseStr.dropLast())
+        let validation = RelayEndpointPolicy.normalize(urlStr)
+        guard let baseStr = validation.normalizedURL else {
+            return (false, nil, validation.message)
         }
         
         var queryItems = [

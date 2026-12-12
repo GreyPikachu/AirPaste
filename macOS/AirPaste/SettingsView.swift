@@ -196,7 +196,7 @@ struct GeneralSettingsSection: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
-                        Text("Передача без сжатия доступна по локальной сети или через собственный сервер ретрансляции. При передаче через базовый Firebase Cloud Relay действует ограничение 1 МБ.")
+                        Text("Передача без сжатия доступна по локальной сети или через собственный сервер ретрансляции. Firestore ограничивает документ 1 МиБ; после Base64 исходные данные через Firebase Cloud Relay должны быть не больше примерно 767 КиБ.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -460,7 +460,7 @@ struct NetworkSettingsSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Использовать собственный сервер")
                                 .font(.body)
-                            Text("Маршрутизация трафика и передача оригиналов медиафайлов через частный сервер (обход лимита 1 МБ Firebase).")
+                            Text("Маршрутизация трафика и передача оригиналов медиафайлов через частный сервер (обход лимита Firestore: 1 МиБ на документ после Base64).")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -481,7 +481,7 @@ struct NetworkSettingsSection: View {
                                 Text("Адрес сервера (WebSocket URL)")
                                     .font(.caption.bold())
                                     .foregroundColor(.secondary)
-                                TextField("ws://45.91.248.78:8765", text: $viewModel.customRelayUrl)
+                                TextField("wss://relay.example.com", text: $viewModel.customRelayUrl)
                                     .textFieldStyle(RoundedBorderTextFieldStyle())
                                     .font(.system(size: 12, design: .monospaced))
                                     .onSubmit {
@@ -549,7 +549,7 @@ struct NetworkSettingsSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Использовать Cloud Relay (Firebase)")
                                 .font(.body)
-                            Text("Резервная передача буфера обмена и файлов, когда устройства находятся в разных сетях.")
+                            Text("Резервная передача буфера обмена и служебных кадров, когда устройства находятся в разных сетях.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -846,8 +846,24 @@ struct CloudRelayGuideSheet: View {
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isRoomMember(roomId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)/rooms/$(roomId));
+    }
+    match /users/{uid}/rooms/{roomId} {
+      allow read, delete: if signedIn()
+        && request.auth.uid == uid
+        && resource.data.ownerUid == uid;
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.ownerUid == uid
+        && request.resource.data.roomId == roomId;
+    }
     match /airpaste/{roomId} {
-      allow read, write: if true;
+      allow read, write: if isRoomMember(roomId);
     }
   }
 }
@@ -869,7 +885,7 @@ service cloud.firestore {
             
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("AirPaste использует Google Cloud Firestore как резервный канал связи. Все передаваемые данные шифруются сквозным алгоритмом AES-256 (E2EE) на вашем устройстве перед отправкой в облако.")
+                    Text("AirPaste использует Google Cloud Firestore как резервный канал для текста и служебных кадров. Буфер обмена и управляющие данные шифруются на устройстве; медиафайлы через Firebase передаются только в сжатом резервном режиме.")
                         .font(.body)
                         .foregroundColor(.secondary)
                     
@@ -885,9 +901,15 @@ service cloud.firestore {
                             .foregroundColor(.secondary)
                     }
                     
-                    GuideStepView(number: "3", title: "Настройте правила доступа (Rules)") {
+                    GuideStepView(number: "3", title: "Включите анонимную аутентификацию") {
+                        Text("В разделе Authentication → Sign-in method включите провайдер Anonymous. Правила ниже требуют вход в Firebase Auth и не разрешают анонимный доступ без пользователя. App Check можно включить дополнительно после добавления App Check SDK в обе платформы; принудительное включение без SDK заблокирует клиентов.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+
+                    GuideStepView(number: "4", title: "Настройте правила доступа (Rules)") {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Во вкладке «Правила» (Rules) вставьте следующий блок и нажмите «Опубликовать»:")
+                            Text("Во вкладке «Правила» (Rules) вставьте следующий блок и нажмите «Опубликовать». Он разрешает доступ только вошедшим пользователям, у которых есть собственный документ членства в комнате:")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                             
@@ -911,8 +933,14 @@ service cloud.firestore {
                         }
                     }
                     
-                    GuideStepView(number: "4", title: "Скопируйте Project ID и Web API Key") {
+                    GuideStepView(number: "5", title: "Скопируйте Project ID и Web API Key") {
                         Text("Перейдите в Настройки проекта (иконка шестеренки рядом со «Сводка проекта» -> «Общие»). Скопируйте «Идентификатор проекта» и «Ключ веб-API», затем вставьте их в поля настроек AirPaste и нажмите «Протестировать и сохранить».")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+
+                    GuideStepView(number: "6", title: "Ограничьте и ротируйте ключ") {
+                        Text("API-ключ Firebase не является секретом, но его нужно ограничить по нужным API и приложениям. Если ключ уже публиковался, сначала выпустите новый ключ и обновите клиентов, затем отключите старый и только после этого очищайте историю Git по runbook `.memory_bank/runbooks/firebase-key-rotation-and-history-cleanup.md`.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }

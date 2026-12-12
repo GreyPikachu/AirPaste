@@ -92,7 +92,6 @@ class MainActivity : ComponentActivity() {
 fun SetupWizard() {
     val context = LocalContext.current
     var isAccessibilityEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
-    var hasReadLogsPermission by remember { mutableStateOf(checkReadLogsPermission(context)) }
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var isPaired by remember { mutableStateOf(CryptoManager(context).isKeyAvailable) }
     var isServiceRunning by remember { mutableStateOf(isServiceRunning(context)) }
@@ -105,7 +104,6 @@ fun SetupWizard() {
     LaunchedEffect(Unit) {
         while(true) {
             isAccessibilityEnabled = isAccessibilityServiceEnabled(context)
-            hasReadLogsPermission = checkReadLogsPermission(context)
             canDrawOverlays = Settings.canDrawOverlays(context)
             isPaired = CryptoManager(context).isKeyAvailable
             isServiceRunning = isServiceRunning(context)
@@ -116,10 +114,10 @@ fun SetupWizard() {
         }
     }
 
-    val allPermissionsGranted = isAccessibilityEnabled && hasReadLogsPermission && canDrawOverlays && hasMediaPermission && isIgnoringBattery
-    val completedSteps = listOf(isAccessibilityEnabled, canDrawOverlays, hasReadLogsPermission, hasMediaPermission, isIgnoringBattery, isPaired)
+    val allPermissionsGranted = isAccessibilityEnabled && canDrawOverlays && hasMediaPermission && isIgnoringBattery
+    val completedSteps = listOf(isAccessibilityEnabled, canDrawOverlays, hasMediaPermission, isIgnoringBattery, isPaired)
         .count { it }
-    val totalSteps = 6
+    val totalSteps = 5
 
     Column(
         modifier = Modifier
@@ -225,44 +223,6 @@ fun SetupWizard() {
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        SetupCard(
-            stepNumber = 3,
-            title = "Доступ к логам (READ_LOGS)",
-            description = "Требуется для моментального отслеживания изменения текста в буфере обмена через системные логи.",
-            isEnabled = hasReadLogsPermission,
-            onAction = null,
-            extraContent = if (!hasReadLogsPermission) {
-                {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "Выполните команды через ADB (на компьютере):",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "adb shell pm grant com.example.airpaste android.permission.READ_LOGS\n" +
-                                       "adb shell cmd appops set com.example.airpaste AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore\n" +
-                                       "adb shell cmd appops set com.example.airpaste READ_CLIPBOARD allow",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-                    }
-                }
-            } else null
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
         // Media Permission Card
         val requestMediaPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
             androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
@@ -271,7 +231,7 @@ fun SetupWizard() {
         }
 
         SetupCard(
-            stepNumber = 4,
+            stepNumber = 3,
             title = "Доступ к фото и видео",
             description = "Разрешение нужно, чтобы новые скриншоты и скопированные изображения автоматически отправлялись на Mac.",
             isEnabled = hasMediaPermission,
@@ -287,7 +247,7 @@ fun SetupWizard() {
         Spacer(modifier = Modifier.height(8.dp))
 
         SetupCard(
-            stepNumber = 5,
+            stepNumber = 4,
             title = "Работа в фоне (Батарея)",
             description = "Чтобы система Android не отключала службу специальных возможностей и само приложение, необходимо отключить для него оптимизацию расхода батареи.",
             isEnabled = isIgnoringBattery,
@@ -650,7 +610,7 @@ fun PairingCard(isPaired: Boolean, macName: String?, context: Context) {
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (isPaired) "✓" else "6",
+                        text = if (isPaired) "✓" else "5",
                         color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
@@ -917,10 +877,6 @@ fun isAccessibilityServiceEnabled(context: Context): Boolean {
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     )
     return enabledServices?.contains(service) == true
-}
-
-fun checkReadLogsPermission(context: Context): Boolean {
-    return context.checkCallingOrSelfPermission(android.Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
 }
 
 fun checkMediaPermission(context: Context): Boolean {

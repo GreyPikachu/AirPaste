@@ -1,6 +1,41 @@
 import Foundation
 import Combine
 
+/// Firestore size accounting for the Base64-encoded relay field.
+///
+/// Firestore limits a document to 1 MiB. The relay stores the payload in a
+/// Base64 string, so the raw byte limit must be calculated after the ~4/3
+/// expansion, with room reserved for the field envelope.
+enum FirestorePayloadLimits {
+    static let documentLimitBytes = 1_048_576
+    static let envelopeReserveBytes = 1_024
+    static let maxBase64FieldBytes = documentLimitBytes - envelopeReserveBytes
+    static let maxRawPayloadBytes = (maxBase64FieldBytes / 4) * 3
+
+    /// `ceil(raw * 4 / 3)` without floating-point rounding.
+    static func base64ExpandedLength(forRawBytes rawBytes: Int) -> Int {
+        guard rawBytes > 0 else { return 0 }
+        let expanded = (Int64(rawBytes) * 4 + 2) / 3
+        return expanded > Int64(Int.max) ? Int.max : Int(expanded)
+    }
+
+    /// Actual Base64 output length, including the `=` padding characters.
+    static func paddedBase64Length(forRawBytes rawBytes: Int) -> Int {
+        guard rawBytes > 0 else { return 0 }
+        let padded = ((Int64(rawBytes) + 2) / 3) * 4
+        return padded > Int64(Int.max) ? Int.max : Int(padded)
+    }
+
+    static func acceptsRawPayload(_ rawBytes: Int) -> Bool {
+        guard rawBytes >= 0, rawBytes <= maxRawPayloadBytes else { return false }
+        let expanded = max(
+            base64ExpandedLength(forRawBytes: rawBytes),
+            paddedBase64Length(forRawBytes: rawBytes)
+        )
+        return expanded <= maxBase64FieldBytes
+    }
+}
+
 class CloudRelayManager: ObservableObject {
     static let shared = CloudRelayManager()
     
@@ -33,11 +68,23 @@ class CloudRelayManager: ObservableObject {
     }
     
     private func seedFromLocalSecretsIfAvailable() {
-        let possiblePaths = [
-            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("local_secrets.json").path,
-            "/Users/test/LittleProjects/AirPaste/local_secrets.json",
-            FileManager.default.currentDirectoryPath + "/local_secrets.json"
-        ]
+        // Local credential seeding is a developer convenience only. Release
+        // builds never read secrets from disk implicitly; configure Cloud Relay
+        // explicitly in Settings instead.
+        #if DEBUG
+        var possiblePaths: [String] = []
+        if let override = ProcessInfo.processInfo.environment["AIRPASTE_LOCAL_SECRETS_PATH"],
+           !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            possiblePaths.append(override)
+        }
+        if let bundled = Bundle.main.url(forResource: "local_secrets", withExtension: "json") {
+            possiblePaths.append(bundled.path)
+        }
+        possiblePaths.append(
+            Bundle.main.bundleURL.deletingLastPathComponent()
+                .appendingPathComponent("local_secrets.json").path
+        )
+        possiblePaths.append(FileManager.default.currentDirectoryPath + "/local_secrets.json")
         
         for path in possiblePaths {
             if FileManager.default.fileExists(atPath: path),
@@ -59,6 +106,7 @@ class CloudRelayManager: ObservableObject {
                 }
             }
         }
+        #endif
     }
     
     func testConnection(projectId: String, apiKey: String) async -> (success: Bool, message: String) {
@@ -71,33 +119,138 @@ class CloudRelayManager: ObservableObject {
         if trimmedKey.isEmpty {
             return (false, "Укажите API-ключ Firebase")
         }
-        
-        guard let url = URL(string: "https://firestore.googleapis.com/v1/projects/\(trimmedProj)/databases/(default)/documents/airpaste?pageSize=1&key=\(trimmedKey)") else {
-            return (false, "Некорректный формат URL проекта")
+
+        let authResult = await signInAnonymously(apiKey: trimmedKey)
+        let auth: AnonymousFirebaseAuth
+        switch authResult {
+        case .success(let session):
+            auth = session
+        case .failure(let message):
+            return (false, message)
         }
-        
+
+        return await probeMembership(
+            projectId: trimmedProj,
+            apiKey: trimmedKey,
+            uid: auth.uid,
+            idToken: auth.idToken
+        )
+    }
+
+    // MARK: - Secure connection probe
+
+    private struct AnonymousFirebaseAuth {
+        let uid: String
+        let idToken: String
+    }
+
+    private enum AnonymousAuthResult {
+        case success(AnonymousFirebaseAuth)
+        case failure(String)
+    }
+
+    private func signInAnonymously(apiKey: String) async -> AnonymousAuthResult {
+        guard let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=\(apiKey)") else {
+            return .failure("Некорректный API-ключ Firebase")
+        }
+
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        request.httpMethod = "POST"
         request.timeoutInterval = 10.0
-        
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["returnSecureToken": true])
+
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
-                return (false, "Не удалось получить ответ от сервера")
+                return .failure("Не удалось получить ответ от Firebase Authentication")
             }
-            
-            if httpResponse.statusCode == 200 {
-                return (true, "Подключение успешно! База доступна.")
-            } else if httpResponse.statusCode == 403 {
-                return (false, "Ошибка 403: Доступ запрещен. Проверьте API-ключ и правила Firestore Rules.")
-            } else if httpResponse.statusCode == 404 {
-                return (false, "Ошибка 404: Проект или база данных Firestore не найдены.")
-            } else {
-                return (false, "Сервер вернул код ошибки: \(httpResponse.statusCode)")
+
+            if httpResponse.statusCode == 200,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let uid = json["localId"] as? String,
+               let idToken = json["idToken"] as? String {
+                return .success(AnonymousFirebaseAuth(uid: uid, idToken: idToken))
+            }
+
+            switch httpResponse.statusCode {
+            case 400:
+                return .failure("Анонимный вход выключен. Включите Authentication → Sign-in method → Anonymous в Firebase Console.")
+            case 401, 403:
+                return .failure("Ключ API не разрешает Firebase Authentication (HTTP \(httpResponse.statusCode)).")
+            default:
+                let detail = firebaseErrorMessage(from: data)
+                return .failure("Ошибка Firebase Authentication: HTTP \(httpResponse.statusCode)\(detail.isEmpty ? "" : " — \(detail)")")
             }
         } catch {
-            return (false, "Сетевая ошибка: \(error.localizedDescription)")
+            return .failure("Сетевая ошибка Firebase Authentication: \(error.localizedDescription)")
         }
+    }
+
+    private func probeMembership(
+        projectId: String,
+        apiKey: String,
+        uid: String,
+        idToken: String
+    ) async -> (success: Bool, message: String) {
+        let roomId = "__airpaste_connection_probe"
+        guard let url = URL(string: "https://firestore.googleapis.com/v1/projects/\(projectId)/databases/(default)/documents/users/\(uid)/rooms/\(roomId)?key=\(apiKey)") else {
+            return (false, "Некорректный формат URL проекта")
+        }
+
+        let body: [String: Any] = [
+            "fields": [
+                "roomId": ["stringValue": roomId],
+                "ownerUid": ["stringValue": uid],
+                "updatedAt": ["integerValue": String(Int64(Date().timeIntervalSince1970 * 1000))]
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.timeoutInterval = 10.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                return (false, "Не удалось получить ответ от Firestore")
+            }
+
+            guard (200...299).contains(httpResponse.statusCode) else {
+                switch httpResponse.statusCode {
+                case 401, 403:
+                    return (false, "Firestore отклонил доступ (HTTP \(httpResponse.statusCode)). Опубликуйте безопасные правила и включите анонимный вход.")
+                case 404:
+                    return (false, "База Firestore не найдена (HTTP 404). Создайте базу и опубликуйте безопасные правила.")
+                default:
+                    let detail = firebaseErrorMessage(from: data)
+                    return (false, "Ошибка Firestore: HTTP \(httpResponse.statusCode)\(detail.isEmpty ? "" : " — \(detail)")")
+                }
+            }
+
+            // Best-effort cleanup of the probe membership document.
+            var cleanupRequest = URLRequest(url: url)
+            cleanupRequest.httpMethod = "DELETE"
+            cleanupRequest.timeoutInterval = 5.0
+            cleanupRequest.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+            _ = try? await URLSession.shared.data(for: cleanupRequest)
+
+            return (true, "Подключение успешно: Firebase Auth и Firestore доступны.")
+        } catch {
+            return (false, "Сетевая ошибка Firestore: \(error.localizedDescription)")
+        }
+    }
+
+    private func firebaseErrorMessage(from data: Data) -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = json["error"] as? [String: Any],
+              let message = error["message"] as? String else {
+            return ""
+        }
+        return message
     }
     
     func save(projectId: String, apiKey: String, isEnabled: Bool) {

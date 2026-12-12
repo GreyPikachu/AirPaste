@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   DEBUG-ONLY network policy.
+
+   Local development may point the custom relay at a LAN host over ws://, so
+   this debug source set permits cleartext. Release builds use the main config
+   and reject cleartext HTTP/WebSocket traffic.
+
+   This does not affect the raw LAN TCP transport, which is available in all
+   build types.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
