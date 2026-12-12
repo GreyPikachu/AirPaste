@@ -1,4 +1,12 @@
-# Модуль 04: Прямой P2P QUIC-стриминг файлов вне дома через Iroh (`iroh-ffi` для Kotlin и Swift)
+# Модуль 04: [BACKLOG / НЕ РЕАЛИЗОВАНО] Iroh QUIC P2P (`iroh-ffi` для Kotlin и Swift)
+
+> **СТАТУС: BACKLOG, НЕ РЕАЛИЗОВАНО (TASK-042 — To Do).**
+> В репозитории нет `IrohOnDemandNode.kt`, `IrohP2PTransport.kt` или
+> `IrohNodeManager.swift`; Android/macOS не подключают `iroh-ffi`/`IrohLib`.
+> Текущие вне-домашние каналы: Custom Go WebSocket relay и legacy
+> WebRTC/Firebase. Ниже — спецификация для будущей реализации, а не описание
+> текущего поведения. Не ссылайтесь на этот модуль как на реализованную функцию
+> и не считайте Iroh-тесты выполненными.
 
 > **Инструкция для Планировщика и Разработчика:**
 > * **Когда обращаться к этому файлу:** при реализации передачи файлов любого размера (от 50 КБ до 10 ГБ+) между разными сетями (4G/5G LTE ↔ домашний/офисный Wi-Fi) или внутри изолированного корпоративного Wi-Fi (`AP Isolation`) **без собственного VPS-сервера**.
@@ -9,7 +17,7 @@
 
 ## 1. Сборка и подключение `iroh-ffi` (Android & macOS)
 
-### 1.1. Android (`Android/app/build.gradle.kts`)
+### 1.1. Android (`Android/app/build.gradle.kts`) — план, зависимости пока не добавлены
 Для предотвращения ошибки `UnsatisfiedLinkError` и соблюдения требования Google Play к выравниванию страниц памяти 16 КБ (Android 15+):
 
 ```kotlin
@@ -34,19 +42,20 @@ dependencies {
 }
 ```
 
-> **Скрипт локальной сборки (если нативные .so отсутствуют в репозитории Maven):**
-> В проекте предусмотрен автономный скрипт `scripts/build_iroh_android.sh`:
+> **Скрипт локальной сборки (план; в текущем репозитории отсутствует):**
+> Предполагаемый `scripts/build_iroh_android.sh` нужно будет добавить вместе с
+> реализацией TASK-042. Сейчас такого файла нет:
 > ```bash
 > cargo ndk -t arm64-v8a -t x86_64 -o Android/app/src/main/jniLibs build --release
 > ```
 
-### 1.2. macOS (`Xcode / Swift Package Manager`)
+### 1.2. macOS (`Xcode / Swift Package Manager`) — план, пакет пока не подключён
 1. Подключите SwiftPM пакет `https://github.com/n0-computer/iroh-ffi` (таргет `IrohLib`).
 2. В таргете проекта добавьте системные фреймворки `SystemConfiguration.framework` и `CoreWLAN.framework`.
 
 ---
 
-## 2. On-Demand жизненный цикл и постоянный ключ Ed25519 на Android (`IrohOnDemandNode.kt`)
+## 2. On-Demand жизненный цикл и постоянный ключ Ed25519 на Android (`IrohOnDemandNode.kt`) — целевой код
 
 Этот класс предотвращает разряд батареи: в режиме покоя нода закрыта, keepalive-пинги отсутствуют. Постоянный `SecretKey` исключает сброс сопряжения при перезапуске приложения:
 
@@ -135,7 +144,7 @@ class IrohOnDemandNode(private val context: Context) {
 
 ---
 
-## 3. Полнодуплексный стриминг файлов на Android (`IrohP2PTransport.kt`)
+## 3. Полнодуплексный стриминг файлов на Android (`IrohP2PTransport.kt`) — целевой код
 
 Реализует паттерн **Stream-per-Transfer**: файл передается непрерывно в одном QUIC-стриме, а кадры `TYPE_ACK` принимаются из обратного канала асинхронно:
 
@@ -192,7 +201,7 @@ class IrohP2PTransport(
 
 ---
 
-## 4. Приёмник QUIC-стримов на macOS (`IrohNodeManager.swift`)
+## 4. Приёмник QUIC-стримов на macOS (`IrohNodeManager.swift`) — целевой код
 
 На macOS узел Iroh поднимается заблаговременно (при старте приложения), сохраняет постоянный ключ в Keychain и обрабатывает входящие подключения через **двухфазный handshake**:
 

@@ -1,12 +1,24 @@
 # Модуль 05: Долгоживущий потоковый TCP-сокет (`PersistentLanSession`), Zero-Copy чтение `ContentResolver`, управление питанием Doze (`TransferPowerGuard`) и интеграция в `SentinelService`
 
+> **Статус на 2026-12-12.**
+> * `PersistentLanSession`, `TransferPowerGuard` и Zero-Copy чтение реализованы.
+> * `ResumableOutboxEngine` использует окно **1 МБ**, а не 512 КБ.
+> * `FILE_META` пока без `v`/`sha256`; `FILE_EOF 0x07` не отправляется.
+> * Iroh/QUIC **не реализован (TASK-042 backlog)**. Текущий fallback —
+>   `CustomServerRelay`; фрагменты с `IrohOnDemandNode` ниже — целевой reference,
+>   которого нет в репозитории.
+> * `LogcatWatcher` удалён в текущем worktree (TASK-075): файла нет,
+>   `READ_LOGS` нет в manifest/UI, `SentinelService` не вызывает
+>   `setupLogcatWatcher()`. Устаревшие комментарии в `ClipboardSentinel.kt`
+>   не являются активным путём.
+
 > **Инструкция для Планировщика и Разработчика:**
 > * **Когда обращаться к этому файлу:** при реализации и переработке [`NetworkClient.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/NetworkClient.kt), [`SentinelService.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/SentinelService.kt), [`ShareActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ShareActivity.kt) и `TransferPowerGuard.kt`.
 > * **Какие уязвимости Red-Team аудита здесь закрыты:**
 >   * **Атака 07 и Вектор 2 Архитектора (`new Socket()` на каждый 64 КБ чанк -> исчерпание портов `TIME_WAIT` и `BindException`):** создание сокета на каждый чанк полностью ликвидировано. Введён класс `PersistentLanSession`, удерживающий **один постоянный двунаправленный TCP-сокет** на всю передачу, пишущий поток 64 КБ кадров и читающий встречные `ACK / ACK_FINAL / NACK_RESUME` в фоновой корутине.
->   * **Вектор 10 Архитектора и Вектор 9 Прагматика (Копирование 1.8 ГБ видео в `/cache` через `copyUriToCacheSafely`):** предварительное копирование файлов во внутренний кэш полностью удалено! Файлы читаются потоково напрямую из системного дескриптора `contentResolver.openFileDescriptor(uri, "r")` через `FileChannel.position(byteOffset)` (расход места на флеш-памяти = **0 байт**).
+>   * **Вектор 10 Архитектора и Вектор 9 Прагматика (Копирование 1.8 ГБ видео в `/cache`):** AirWire v3 path читает файл потоково из `contentResolver.openFileDescriptor(uri, "r")` через `FileChannel.position(byteOffset)` без промежуточного кэша. Legacy fallback (`sendLegacyFile`) всё ещё использует `copyUriToCache`; это его известное ограничение, не AirWire-путь.
 >   * **Вектор 7 Прагматика и Вектор 8 Критика (Устаревший `WIFI_MODE_FULL_HIGH_PERF`, Doze Sleep, бан в Google Play за WakeLock > 2 ч и краш Android 15 `Service.onTimeout`):** внедрён класс `TransferPowerGuard`, берущий короткий `PARTIAL_WAKE_LOCK` со сторожевым таймером (watchdog) на 3 минуты (автопродление при каждом чанке) и `WifiLock` только во время активной прокачки байтов. Добавлена корректная обработка `Service.onTimeout(Int, Int)` для Android 15.
->   * **Вектор 11 Критика (Зависание UI на 2 минуты при предварительном расчёте SHA-256 для 2 ГБ видео):** расчёт контрольной суммы переведён в потоковый режим в фоновом потоке либо вычисляется на стороне приёмника в момент сборки файла.
+>   * **Вектор 11 Критика (Зависание UI на 2 минуты при предварительном расчёте SHA-256 для 2 ГБ видео):** потоковый SHA-256 helper (`StreamingFileReader.kt`) есть, но в текущем `ResumableOutboxEngine` digest не передаётся в META/EOF. Это исправляет TASK-055.
 > * **Какие MCP-серверы и Skills использовать:**
 >   * MCP: `android-adb` ([landicefu/android-adb-mcp-server](https://github.com/landicefu/android-adb-mcp-server)), `mobile-mcp` ([mobile-next/mobile-mcp](https://github.com/mobile-next/mobile-mcp)).
 >   * Skills: `claude-android-ninja` и `claude-android-skill` (локально в `.agents/skills/`).
@@ -15,7 +27,12 @@
 
 ## 1. Долгоживущий потоковый TCP-клиент для LAN (`PersistentLanSession.kt`)
 
-Вместо открытия и закрытия 16 384 сокетов на 1 ГБ файл этот класс держит **одно открытое TCP-соединение** с `tcpNoDelay = true` и `keepAlive = true`, читает входящие кадры `ACK (0xFE)` / `ACK_FINAL (0xFD)` / `NACK_RESUME (0xFF)` в фоновой корутине и реализует **Circuit Breaker** (если LAN-адрес Mac недоступен вне дома, он не ждёт таймаут на каждом чанке, а помечает LAN как `unreachable` на 15 секунд):
+Вместо открытия и закрытия 16 384 сокетов на 1 ГБ файл этот класс держит **одно
+открытое TCP-соединение** с `tcpNoDelay = true` и `keepAlive = true`, читает
+входящие кадры `ACK (0xFE)` / `ACK_FINAL (0xFD)` / `NACK_RESUME (0xFF)` в фоновой
+корутине и реализует **Circuit Breaker**. Текущее значение cooldown в коде —
+3 секунды; контракт требует сбрасывать breaker только при подтверждённом новом
+endpoint, а не при любом изменении host/port (известный регресс AUD-15).
 
 ```kotlin
 package com.example.airpaste.transport
@@ -41,7 +58,7 @@ class PersistentLanSession(
         private const val TAG = "PersistentLanSession"
         private const val CONNECT_TIMEOUT_MS = 800       // Быстрый таймаут LAN (800 мс)
         private const val READ_TIMEOUT_MS = 30_000       // 30 с между кадрами
-        private const val CIRCUIT_BREAKER_COOLDOWN_MS = 15_000L
+    private const val CIRCUIT_BREAKER_COOLDOWN_MS = 3_000L
     }
 
     private val writeMutex = Mutex()
@@ -65,7 +82,7 @@ class PersistentLanSession(
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             if (now < circuitOpenUntilMs.get()) {
-                return@withContext false // Circuit Breaker открыт: мгновенный переход на Iroh QUIC P2P!
+                return@withContext false // Circuit Breaker открыт: мгновенный переход на relay/legacy
             }
 
             writeMutex.withLock {
@@ -341,9 +358,11 @@ class StreamingFileReader(
 
 ---
 
-## 4. Полная интеграция в `SentinelService.kt` (Android 14–15 Ready)
+## 4. Целевая интеграция в `SentinelService.kt` (reference; текущий код отличается)
 
-Ниже показана готовая к внедрению сборка всех компонентов внутри `SentinelService.kt`:
+Ниже показан целевой reference. В текущем `SentinelService.kt` нет `irohNode`;
+вне-домашний fallback идёт через `CustomServerRelay`; `LogcatWatcher` удалён
+в TASK-075.
 * Корректные `foregroundServiceType` (`connectedDevice`).
 * Обработка таймаута Android 15 `Service.onTimeout(Int, Int)`.
 * Удаление утечки `OnPrimaryClipChangedListener`.
@@ -552,9 +571,9 @@ class SentinelService : Service() {
 
 ---
 
-## 5. Исправление бага в `ShareActivity.kt` на Android 10–12 (P0)
+## 5. Историческое исправление бага в `ShareActivity.kt` на Android 10–12 (P0)
 
-В текущем [`ShareActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ShareActivity.kt) допущена фатальная ошибка `Build.VERSION.SDK_INT >= Build.VERSION_CODES.SDK_INT` (сравнение константы с собой, всегда `true`, вызывающая краш `NoSuchMethodError` на Android < 13):
+Ранее в [`ShareActivity.kt`](file:///Users/test/LittleProjects/AirPaste/Android/app/src/main/java/com/example/airpaste/ShareActivity.kt) была ошибка `Build.VERSION.SDK_INT >= Build.VERSION_CODES.SDK_INT` (сравнение константы с собой, всегда `true`, вызывавшее краш `NoSuchMethodError` на Android < 13). В текущем коде используется корректная проверка `TIRAMISU`:
 
 ```kotlin
 // Внутри ShareActivity.kt:

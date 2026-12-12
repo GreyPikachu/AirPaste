@@ -1,5 +1,14 @@
 # Модуль 02: Приоритетный диспетчер `Outbox`, скользящее окно подтверждений и математическая докачка (`NACK_RESUME`)
 
+> **Статус на 2026-12-12.** Текущий `ResumableOutboxEngine.kt` использует окно
+> **1 МБ (1024 КБ = 16 кредитов по 64 КБ)**, а не 512 КБ. `FILE_META` сейчас
+> собирается интерполяцией только из `name` и `size` (без `v` и `sha256`),
+> `FILE_EOF 0x07` отсутствует, а `ACK_FINAL` обрабатывается как
+> `confirmed = header.byteOffset`. Это расходится с замороженным контрактом;
+> исправления — TASK-053/055. Фрагменты кода ниже — **целевой reference**, а не
+> дословная копия текущего файла. Iroh/QUIC — backlog (TASK-042), фактический
+> fallback — Custom Go relay / legacy.
+
 > **Инструкция для Планировщика и Разработчика:**
 > * **Когда обращаться к этому файлу:** при реализации очереди отправки задач, параллельной обработки срочного текста буфера обмена (P0) и тяжёлых файлов, управления подтверждениями смещений (`confirmedByteOffset`) и возобновления прерванного стриминга на Android и macOS.
 > * **Какие Agent Skills активировать:**
@@ -17,15 +26,15 @@ flowchart TD
     UserCopy["Пользователь копирует текст"] --> UrgentQueue["UrgentQueue (Channel.UNLIMITED)"]
     UrgentQueue --> UrgentWorker["UrgentDispatcher (Coroutine P0)"]
     UrgentWorker --> FastLan{"LAN сокет готов?"}
-    FastLan -- "Да (0-5 мс)" --> SendLan["Отправка кадра 0x01 в LAN TCP"]
+    FastLan -- "Да (0-5 мс)" --> SendLan["Отправка кадра 0x02 в LAN TCP"]
     FastLan -- "Нет" --> SendCloud["Параллельно: Go Relay WSS + Firestore (<50KB)"]
 
     UserShare["Пользователь отправляет файл"] --> FileQueue["FileTransferQueue (Channel.BUFFERED)"]
     FileQueue --> FileWorker["FileStreamingWorker (Изолированная Coroutine)"]
-    FileWorker --> SlidingWindow["Sliding Window Engine (In-Flight <= 512 KB)"]
+    FileWorker --> SlidingWindow["Sliding Window Engine (In-Flight <= 1 MB)"]
     SlidingWindow --> StreamLan{"LAN доступен?"}
     StreamLan -- "Да" --> PersistentTcp["Persistent LAN TCP Stream"]
-    StreamLan -- "Нет" --> IrohQuic["Iroh QUIC Stream-per-Transfer"]
+    StreamLan -- "Нет" --> Relay["Custom Go WebSocket Relay / legacy fallback<br/>(Iroh — backlog, не реализовано)"]
 ```
 
 ---
@@ -53,7 +62,7 @@ class ResumableOutboxEngine(
     private val context: Context,
     private val masterKeyProvider: () -> ByteArray?,
     private val streamViaPersistentLan: suspend (ByteArray) -> Boolean,
-    private val streamViaIrohQuic: suspend (ByteArray, (AirWireCodec.FrameHeader, ByteArray) -> Unit) -> Boolean,
+    private val streamViaRelayOrLegacy: suspend (ByteArray, (AirWireCodec.FrameHeader, ByteArray) -> Unit) -> Boolean,
     private val sendViaCustomRelay: suspend (ByteArray) -> Boolean,
     private val sendViaFirestoreSignal: suspend (ByteArray) -> Boolean,
     private val isLanReady: () -> Boolean,
@@ -61,7 +70,7 @@ class ResumableOutboxEngine(
 ) {
     companion object {
         private const val TAG = "ResumableOutbox"
-        const val MAX_IN_FLIGHT_BYTES = 512L * 1024L // Кредитное окно: 512 КБ (8 чанков)
+        const val MAX_IN_FLIGHT_BYTES = 1024L * 1024L // Текущее окно: 1 МБ (16 чанков)
         const val CHUNK_SIZE = AirWireCodec.STANDARD_CHUNK_SIZE // 64 КБ
     }
 
@@ -174,11 +183,11 @@ class ResumableOutboxEngine(
                     payload = chunkBytes
                 )
 
-                // Отправляем чанк в активный транспорт (LAN TCP -> Iroh QUIC -> Custom Relay)
+                // Отправляем чанк в активный транспорт (LAN TCP -> Custom Relay -> legacy)
                 val sentOk = if (isLanReady()) {
                     streamViaPersistentLan(frame)
                 } else {
-                    streamViaIrohQuic(frame) { header, payload ->
+                    streamViaRelayOrLegacy(frame) { header, payload ->
                         if (header.frameType == 0xFE.toByte()) {
                             onAckReceived(header.transferId, header.byteOffset)
                         }
@@ -211,18 +220,24 @@ class ResumableOutboxEngine(
                 payload = finalHash
             )
 
-            if (isLanReady()) streamViaPersistentLan(eofFrame) else streamViaIrohQuic(eofFrame) { _, _ -> }
+            if (isLanReady()) streamViaPersistentLan(eofFrame) else streamViaRelayOrLegacy(eofFrame) { _, _ -> }
             job.onComplete(true)
         }
     }
 }
 ```
 
+> **ACK_FINAL в контракте:** `byteOffset` = итоговый размер файла, `payload[0]`
+> = `0x01` (успех) или `0x00` (терминальная ошибка). Android завершает transfer
+> по `ACK_FINAL` и не запускает legacy resend после терминального результата
+> (TASK-052/053).
+
 ---
 
 ## 3. Приёмник файлов с защитой от десинхронизации хеша (`FileTransferResumeTracker.swift`)
 
-В этом классе реализована **математически строгая защита от повторного хеширования** и **Watchdog Reaper** для предотвращения утечек файловых дескрипторов `FileHandle`:
+В текущем классе есть overlap-protection для потокового хэшера и **Watchdog
+Reaper**. SHA-256 проверяется по `FILE_EOF` до atomic commit (TASK-055/056).
 
 ```swift
 import Foundation
@@ -334,6 +349,11 @@ public actor FileTransferResumeTracker {
             return completedTransfers[transferId] == true
         }
 
+        guard state.contiguousBytesWritten == state.totalSize else {
+            logger.error("Refusing commit: size mismatch for \(state.fileName)")
+            return false
+        }
+
         try? state.fileHandle.close()
         let computedHash = Data(state.streamingHasher.finalize())
 
@@ -342,15 +362,17 @@ public actor FileTransferResumeTracker {
             return false
         }
 
-        // Атомарное перемещение из staging в целевую папку
-        if FileManager.default.fileExists(atPath: state.destinationURL.path) {
-            try? FileManager.default.removeItem(at: state.destinationURL)
-        }
-        try FileManager.default.moveItem(at: state.stagingURL, to: state.destinationURL)
+        // Контракт: collision-safe атомарный rename (RENAME_EXCL),
+        // существующий destination не удаляется и не перезаписывается.
+        let finalURL = try commitStagingFile(
+            stagingURL: state.stagingURL,
+            requestedName: state.fileName,
+            saveDirectory: state.destinationURL.deletingLastPathComponent()
+        )
 
         activeStates.removeValue(forKey: transferId)
         completedTransfers[transferId] = true
-        logger.info("Transfer completed and verified: \(state.destinationURL.path)")
+        logger.info("Transfer completed (target reference; hash verified only when META/EOF supplied): \(finalURL.path)")
         return true
     }
 

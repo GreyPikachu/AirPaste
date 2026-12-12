@@ -1,7 +1,12 @@
-# Модуль 04 (Устаревшее имя файла — заменено на `04_IROH_QUIC_P2P_STREAMING.md`): Прямой P2P QUIC-стриминг через Iroh (`iroh-ffi`)
+# Модуль 04 (устаревшее имя файла): WebRTC остаётся legacy-fallback, Iroh — backlog
 
-> **ВАЖНОЕ ПРИМЕЧАНИЕ АРХИТЕКТОРА (AirWire v3):**
-> По результатам Red-Team аудита стек WebRTC DataChannel был **полностью заменён на [Iroh QUIC P2P (`n0-computer/iroh-ffi`)](https://github.com/n0-computer/iroh-ffi)**, так как WebRTC без платного TURN-сервера не пробивает соединение между мобильным CGNAT (4G/5G) и домашним роутером (Symmetric NAT) в 95% случаев.
-> 
-> Полная спецификация и готовый к копированию код для Kotlin (`IrohP2PTransport.kt`) и Swift (`IrohNodeManager.swift`) находятся в файле:
-> * **[04_IROH_QUIC_P2P_STREAMING.md](file:///Users/test/LittleProjects/AirPaste/docs/airwire_v2/04_IROH_QUIC_P2P_STREAMING.md)**
+> **Фактическое состояние на 2026-12-12:**
+> * WebRTC **не удалён**. В коде остаются `WebRTCSignalingClient.kt` на Android и
+>   `WebRTCManager.swift`/`LiveKitWebRTC` на macOS как legacy P2P fallback.
+> * Переход на [Iroh QUIC P2P (`n0-computer/iroh-ffi`)](https://github.com/n0-computer/iroh-ffi)
+>   — **backlog, не реализовано (TASK-042)**. Iroh не участвует в текущих
+>   транспортных потоках.
+> * Спецификация Iroh для будущей реализации находится в
+>   [`04_IROH_QUIC_P2P_STREAMING.md`](04_IROH_QUIC_P2P_STREAMING.md).
+> * WebRTC, как и любой legacy-канал, должен применять общий safe-filename
+>   helper и не считаться SHA-256-verified (см. TASK-074/056).

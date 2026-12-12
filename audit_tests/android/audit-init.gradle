@@ -1,0 +1,15 @@
+def auditDir = System.getenv("AIRPASTE_AUDIT_ANDROID_SRC")
+
+if (auditDir) {
+    gradle.projectsEvaluated {
+        def app = gradle.rootProject.findProject(":app")
+        if (app != null) {
+            app.android.sourceSets.test.java.srcDir(auditDir)
+            if (app.android.sourceSets.test.hasProperty("kotlin")) {
+                app.android.sourceSets.test.kotlin.srcDir(auditDir)
+            }
+        }
+    }
+} else {
+    throw new GradleException("AIRPASTE_AUDIT_ANDROID_SRC is not set")
+}
