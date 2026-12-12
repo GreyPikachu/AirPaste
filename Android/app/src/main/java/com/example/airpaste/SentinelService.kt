@@ -15,6 +15,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -22,14 +23,59 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.example.airpaste.transport.FileTransferOutcome
 import com.example.airpaste.transport.PersistentLanSession
 import com.example.airpaste.transport.ResumableOutboxEngine
 import com.example.airpaste.transport.TransferPowerGuard
 import com.example.airpaste.transport.AirWireCodec
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.net.Inet4Address
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+
+/**
+ * Applies the safe file cascade after one AirWire attempt.
+ *
+ * Only [FileTransferOutcome.RETRYABLE_NO_TRANSPORT] may start the encrypted
+ * legacy/WebRTC fallback, and it may do so at most once. Success and terminal
+ * failures complete the caller without any resend to avoid duplicate files.
+ */
+internal class FileCascadeCoordinator(
+    private val tryLegacyFallback: () -> Unit,
+    private val complete: (Boolean) -> Unit
+) {
+    private companion object {
+        const val OPEN = 0
+        const val TERMINAL_SUCCESS = 1
+        const val TERMINAL_FAILURE = 2
+        const val FALLBACK_STARTED = 3
+    }
+
+    private val state = AtomicInteger(OPEN)
+
+    fun onTransferOutcome(outcome: FileTransferOutcome) {
+        when (outcome) {
+            FileTransferOutcome.SUCCESS -> {
+                if (state.compareAndSet(OPEN, TERMINAL_SUCCESS)) complete(true)
+            }
+            FileTransferOutcome.TERMINAL_FAILURE -> {
+                if (state.compareAndSet(OPEN, TERMINAL_FAILURE)) complete(false)
+            }
+            FileTransferOutcome.RETRYABLE_NO_TRANSPORT -> {
+                if (state.compareAndSet(OPEN, FALLBACK_STARTED)) tryLegacyFallback()
+            }
+        }
+    }
+}
 
 class SentinelService : Service() {
 
@@ -37,14 +83,16 @@ class SentinelService : Service() {
         private const val TAG = "SentinelService"
         private const val CHANNEL_ID = "sentinel_channel"
         private const val NOTIFICATION_ID = 1
+        private const val BATCH_TARGET_WAIT_MS = 2_500L
+        private const val TARGET_POLL_INTERVAL_MS = 100L
         const val ACTION_CANCEL_TRANSFER = "com.example.airpaste.ACTION_CANCEL_TRANSFER"
     }
 
     private var mediaSentinel: MediaSentinel? = null
-    private var logcatWatcher: LogcatWatcher? = null
     private var nsdHelper: NsdHelper? = null
     private val networkClient = NetworkClient()
     private val imageCompressor = ImageCompressor()
+    private val mediaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var cloudRelay: DataRelay
     private var customServerRelay: CustomServerRelay? = null
     private lateinit var cryptoManager: CryptoManager
@@ -54,11 +102,21 @@ class SentinelService : Service() {
     private var resumableOutboxEngine: ResumableOutboxEngine? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     
-    private var discoveredHost: String? = null
-    private var discoveredPort: Int? = null
-    
-    private var directIp: String? = null
-    private var directPort: Int? = null
+    private data class DiscoveredTarget(
+        val endpoint: LanEndpoint,
+        val serviceName: String?
+    )
+
+    private data class WifiNetworkState(
+        val active: Boolean,
+        val subnet: WifiSubnet?
+    )
+
+    private val targetLock = Any()
+    @Volatile private var discoveredTarget: DiscoveredTarget? = null
+    @Volatile private var directEndpoint: LanEndpoint? = null
+    private var lastNotifiedEndpoint: LanEndpoint? = null
+    private val endpointChanges = Channel<LanEndpoint>(Channel.CONFLATED)
     
     // MulticastLock needed for mDNS to work on WiFi
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -67,6 +125,7 @@ class SentinelService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var nsdRestartRunnable: Runnable? = null
     private var lastDirectClipText: String? = null
     private var lastDirectClipTime = 0L
     
@@ -79,10 +138,7 @@ class SentinelService : Service() {
                 
                 if (uris != null && uris.isNotEmpty()) {
                     Log.i(TAG, "Received shared uris: ${uris.size}")
-                    for (u in uris) {
-                        val uri = android.net.Uri.parse(u)
-                        sendFileOrMedia(uri)
-                    }
+                    sendFileBatch(uris.map { android.net.Uri.parse(it) })
                 } else if (uriStr != null) {
                     val uri = android.net.Uri.parse(uriStr)
                     Log.i(TAG, "Received clipboard/shared uri: $uri")
@@ -139,6 +195,17 @@ class SentinelService : Service() {
                 resumableOutboxEngine?.onControlFrameReceived(header, payload)
             }
         )
+        mediaScope.launch {
+            for (endpoint in endpointChanges) {
+                try {
+                    persistentLanSession?.onEndpointChanged(endpoint.host, endpoint.port)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to apply validated endpoint ${endpoint.host}:${endpoint.port}", e)
+                }
+            }
+        }
         resumableOutboxEngine = ResumableOutboxEngine(
             scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
             contentResolver = contentResolver,
@@ -184,7 +251,6 @@ class SentinelService : Service() {
         acquireMulticastLock()
         setupMediaMonitoring()
         registerClipboardReceiver()
-        setupLogcatWatcher()
         setupDirectClipboardMonitoring()
         loadDirectConnectionInfo()
         setupNsd()
@@ -220,29 +286,23 @@ class SentinelService : Service() {
             override fun onAvailable(network: Network) {
                 Log.i(TAG, ">>> NETWORK AVAILABLE: WiFi connected. Restarting mDNS discovery and Custom Relay...")
                 // Clear old discovered target since network changed
-                discoveredHost = null
-                discoveredPort = null
+                clearDiscoveredTarget()
                 customServerRelay?.reconnect()
                 // Delay slightly to let the network settle
-                handler.postDelayed({
-                    setupNsd()
-                }, 2000)
+                scheduleNsdRestart(2000)
             }
 
             override fun onLost(network: Network) {
                 Log.w(TAG, ">>> NETWORK LOST: WiFi disconnected. Clearing discovered target.")
-                discoveredHost = null
-                discoveredPort = null
+                clearDiscoveredTarget()
+                nsdHelper?.stopDiscovery()
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 // Network capabilities changed (e.g., gained internet)
-                if (discoveredHost == null) {
+                if (discoveredTarget == null) {
                     Log.i(TAG, ">>> NETWORK CAPABILITIES CHANGED. Re-trying mDNS discovery...")
-                    handler.removeCallbacksAndMessages(null)
-                    handler.postDelayed({
-                        setupNsd()
-                    }, 1500)
+                    scheduleNsdRestart(1500)
                 }
             }
         }
@@ -251,19 +311,25 @@ class SentinelService : Service() {
         Log.i(TAG, "Network change monitor registered")
     }
 
+    private fun scheduleNsdRestart(delayMs: Long) {
+        nsdRestartRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            nsdRestartRunnable = null
+            setupNsd(restartDiscovery = true)
+        }
+        nsdRestartRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
+    }
+
     // ======== Direct connection info from QR code ========
 
     private fun loadDirectConnectionInfo() {
         val prefs = getSharedPreferences("airpaste_prefs", Context.MODE_PRIVATE)
         val ip = prefs.getString("direct_ip", null)
         val port = prefs.getInt("direct_port", 0)
-        if (ip != null && port > 0) {
-            directIp = ip
-            directPort = port
-            Log.i(TAG, "Loaded direct connection info: $directIp:$directPort")
-        } else {
-            directIp = null
-            directPort = null
+        directEndpoint = LanEndpoint.of(ip, port)
+        directEndpoint?.let {
+            Log.i(TAG, "Loaded direct connection info: ${it.host}:${it.port}")
         }
     }
 
@@ -271,42 +337,185 @@ class SentinelService : Service() {
 
     // ======== NSD Discovery ========
 
-    private fun setupNsd() {
-        Log.i(TAG, "=== setupNsd() called. Previous target: $discoveredHost:$discoveredPort ===")
-        nsdHelper?.stopDiscovery()
-        nsdHelper = NsdHelper(this, onServiceFound = { info ->
-            try {
-                discoveredHost = info.host?.hostAddress
-                discoveredPort = info.port
-                Log.i(TAG, "!!! TARGET DISCOVERED via mDNS: $discoveredHost:$discoveredPort (name=${info.serviceName}) !!!")
-                
-                val retryUri = pendingRetryUri
-                if (retryUri != null) {
-                    pendingRetryUri = null
-                    Log.i(TAG, "Retrying pending file: $retryUri")
-                    handler.post {
-                        android.widget.Toast.makeText(this@SentinelService, "Mac найден, отправка файла...", android.widget.Toast.LENGTH_SHORT).show()
-                        sendFileOrMedia(retryUri)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception in onServiceFound lambda", e)
+    private fun setupNsd(restartDiscovery: Boolean = false) {
+        val existing = nsdHelper
+        if (existing == null) {
+            Log.i(TAG, "=== setupNsd() creating the single discovery owner ===")
+            val helper = NsdHelper(
+                this,
+                onServiceFound = { info -> handleServiceFound(info) },
+                onServiceLost = { info -> handleServiceLost(info) }
+            )
+            nsdHelper = helper
+            helper.startDiscovery()
+        } else if (restartDiscovery) {
+            Log.i(TAG, "=== setupNsd() restarting discovery (serialized) ===")
+            existing.restartDiscovery()
+        } else {
+            // startDiscovery() is a no-op while the same owner is starting/active.
+            existing.startDiscovery()
+        }
+    }
+
+    private fun handleServiceFound(info: NsdServiceInfo) {
+        try {
+            val endpoint = endpointFromNsdInfo(info) ?: run {
+                Log.w(TAG, "Ignoring resolved mDNS service with an invalid endpoint: ${info.serviceName}")
+                return
             }
-        }, onServiceLost = { info ->
-            Log.w(TAG, "!!! TARGET LOST via mDNS: ${info.serviceName}. Clearing discovered target.")
-            discoveredHost = null
-            discoveredPort = null
-        })
-        nsdHelper?.startDiscovery()
-        Log.i(TAG, "=== setupNsd() finished, discovery initiated ===")
+            synchronized(targetLock) {
+                discoveredTarget = DiscoveredTarget(endpoint, info.serviceName)
+            }
+            Log.i(
+                TAG,
+                "!!! TARGET DISCOVERED via mDNS: ${endpoint.host}:${endpoint.port} " +
+                    "(name=${info.serviceName}) !!!"
+            )
+            publishEndpointChange(endpoint)
+
+            val retryUri = pendingRetryUri
+            if (retryUri != null) {
+                pendingRetryUri = null
+                Log.i(TAG, "Retrying pending file: $retryUri")
+                handler.post {
+                    android.widget.Toast.makeText(
+                        this@SentinelService,
+                        "Mac найден, отправка файла...",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    sendFileOrMedia(retryUri)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception handling resolved mDNS service", e)
+        }
+    }
+
+    private fun handleServiceLost(info: NsdServiceInfo) {
+        val lostEndpoint = endpointFromNsdInfo(info)
+        var cleared = false
+        synchronized(targetLock) {
+            val current = discoveredTarget
+            if (current != null && NsdTargetOwnership.lostServiceMatchesActive(
+                    activeServiceName = current.serviceName,
+                    activeEndpoint = current.endpoint,
+                    lostServiceName = info.serviceName,
+                    lostEndpoint = lostEndpoint
+                )
+            ) {
+                discoveredTarget = null
+                lastNotifiedEndpoint = null
+                cleared = true
+            }
+        }
+        if (cleared) {
+            Log.w(TAG, "TARGET LOST via mDNS: ${info.serviceName}. Clearing discovered target.")
+        } else {
+            Log.i(TAG, "Ignoring late service-lost for '${info.serviceName}'; a newer target is active.")
+        }
+    }
+
+    private fun endpointFromNsdInfo(info: NsdServiceInfo): LanEndpoint? =
+        LanEndpoint.of(info.host?.hostAddress, info.port)
+
+    private fun clearDiscoveredTarget() {
+        synchronized(targetLock) {
+            discoveredTarget = null
+            lastNotifiedEndpoint = null
+        }
+    }
+
+    private fun publishEndpointChange(endpoint: LanEndpoint) {
+        val changed = synchronized(targetLock) {
+            if (lastNotifiedEndpoint == endpoint) {
+                false
+            } else {
+                lastNotifiedEndpoint = endpoint
+                true
+            }
+        }
+        if (changed) {
+            val result = endpointChanges.trySend(endpoint)
+            if (result.isFailure) {
+                Log.w(TAG, "Failed to queue validated endpoint ${endpoint.host}:${endpoint.port}")
+            }
+        }
+    }
+
+    private fun currentWifiState(): WifiNetworkState {
+        return try {
+            val cm = connectivityManager
+                ?: getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork ?: return WifiNetworkState(false, null)
+            val caps = cm.getNetworkCapabilities(network) ?: return WifiNetworkState(false, null)
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return WifiNetworkState(false, null)
+            }
+
+            val localIpv4 = cm.getLinkProperties(network)?.linkAddresses?.firstOrNull {
+                it.address is Inet4Address && !it.address.isLoopbackAddress
+            }
+            val subnet = localIpv4?.let {
+                val address = it.address.hostAddress
+                if (address.isNullOrBlank()) null else WifiSubnet(address, it.prefixLength)
+            }
+            WifiNetworkState(true, subnet)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to inspect active Wi-Fi subnet", e)
+            WifiNetworkState(false, null)
+        }
+    }
+
+    private fun getSelectedLanEndpoint(): LanEndpoint? {
+        synchronized(targetLock) {
+            val discovered = discoveredTarget?.endpoint?.takeIf { it.isValid() }
+            if (discovered != null) {
+                publishEndpointChange(discovered)
+                return discovered
+            }
+        }
+
+        val wifi = currentWifiState()
+
+        // Re-check under the ownership lock before publishing a direct-IP
+        // fallback so a fresher mDNS target can never be overwritten by a
+        // stale selection computed a moment earlier.
+        synchronized(targetLock) {
+            val discovered = discoveredTarget?.endpoint?.takeIf { it.isValid() }
+            val endpoint = discovered ?: LanTargetSelectionPolicy.select(
+                discovered = null,
+                direct = directEndpoint,
+                wifiActive = wifi.active,
+                wifiSubnet = wifi.subnet
+            ).endpoint
+            if (endpoint == null) {
+                lastNotifiedEndpoint = null
+                return null
+            }
+            publishEndpointChange(endpoint)
+            return endpoint
+        }
+    }
+
+    private suspend fun awaitResolvedLanTargetOnce(
+        timeoutMs: Long = BATCH_TARGET_WAIT_MS
+    ): LanEndpoint? {
+        getSelectedLanEndpoint()?.let { return it }
+        return withTimeoutOrNull(timeoutMs) {
+            var endpoint = getSelectedLanEndpoint()
+            while (endpoint == null) {
+                delay(TARGET_POLL_INTERVAL_MS)
+                endpoint = getSelectedLanEndpoint()
+            }
+            endpoint
+        }
     }
 
     // ======== Send data ========
 
     private fun getTargetHostAndPort(): Pair<String?, Int?> {
-        val host = discoveredHost ?: directIp
-        val port = discoveredPort ?: directPort
-        return Pair(host, port)
+        val endpoint = getSelectedLanEndpoint() ?: return Pair(null, null)
+        return Pair(endpoint.host, endpoint.port)
     }
 
     private fun sendText(text: String, overrideHost: String? = null, overridePort: Int? = null) {
@@ -387,7 +596,72 @@ class SentinelService : Service() {
         }
     }
 
-    private fun sendFileOrMedia(uri: android.net.Uri, onComplete: ((Boolean) -> Unit)? = null) {
+    private fun sendFileBatch(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val totalFiles = uris.size
+        handler.post {
+            android.widget.Toast.makeText(
+                this,
+                "Начало отправки $totalFiles файлов...",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        mediaScope.launch {
+            // One bounded wait for the whole batch. Individual chunks never poll.
+            val target = awaitResolvedLanTargetOnce()
+            if (target != null) {
+                Log.i(TAG, "Batch target ready: ${target.host}:${target.port}")
+            } else {
+                Log.w(TAG, "Batch target wait expired; relay/fallback channels will be used")
+            }
+
+            val completed = AtomicInteger(0)
+            val successes = AtomicInteger(0)
+            for (uri in uris) {
+                sendFileOrMedia(
+                    uri = uri,
+                    onComplete = { success ->
+                        if (success) successes.incrementAndGet()
+                        if (completed.incrementAndGet() == totalFiles) {
+                            val successCount = successes.get()
+                            val failCount = totalFiles - successCount
+                            handler.post {
+                                val msg = if (failCount == 0) {
+                                    "Успешно отправлено $totalFiles файлов"
+                                } else {
+                                    "Отправлено $successCount из $totalFiles. Ошибок: $failCount"
+                                }
+                                android.widget.Toast.makeText(
+                                    this@SentinelService,
+                                    msg,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                                Log.i(TAG, "Batch transfer finished. $msg")
+                            }
+                        }
+                    },
+                    waitForTarget = false
+                )
+            }
+        }
+    }
+
+    private fun sendFileOrMedia(
+        uri: android.net.Uri,
+        onComplete: ((Boolean) -> Unit)? = null,
+        waitForTarget: Boolean = true
+    ) {
+        if (waitForTarget) {
+            mediaScope.launch {
+                val target = awaitResolvedLanTargetOnce()
+                if (target == null) {
+                    Log.w(TAG, "No validated LAN target before sending $uri; using fallback channels")
+                }
+                sendFileOrMedia(uri, onComplete, waitForTarget = false)
+            }
+            return
+        }
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (e: SecurityException) {
@@ -398,7 +672,9 @@ class SentinelService : Service() {
         val mimeType = getMimeType(uri)
         Log.i(TAG, "sendFileOrMedia: uri=$uri, mimeType=$mimeType")
         if (mimeType?.startsWith("image/") == true) {
-            sendMedia(uri, isScreenshot = false, onComplete = onComplete)
+            mediaScope.launch {
+                sendMedia(uri, isScreenshot = false, onComplete = onComplete)
+            }
         } else {
             sendFile(uri, onComplete = onComplete)
         }
@@ -471,6 +747,33 @@ class SentinelService : Service() {
         if (engine != null && size > 0) {
             Log.i(TAG, "AirWire v3 Zero-Copy streaming file: $name ($size bytes) from $uri")
             updateProgressNotification(0, name)
+            val cascade = FileCascadeCoordinator(
+                tryLegacyFallback = {
+                    Log.w(
+                        TAG,
+                        "AirWire v3 sent no frame for $name (no target/transport); " +
+                            "trying encrypted legacy fallback once"
+                    )
+                    sendEncryptedLegacyFile(uri, name, size) { success ->
+                        onComplete?.invoke(success)
+                    }
+                },
+                complete = { success ->
+                    if (success) {
+                        Log.i(TAG, "AirWire v3 file transfer completed: $name")
+                    } else {
+                        // A frame (or ACK_FINAL failure) may already have reached the
+                        // receiver. Never resend the same file through another
+                        // transport: doing so can duplicate a committed file.
+                        Log.e(
+                            TAG,
+                            "AirWire v3 file transfer failed after frames were sent for $name; " +
+                                "not resending"
+                        )
+                    }
+                    onComplete?.invoke(success)
+                }
+            )
             engine.enqueueFileTransfer(
                 sourceUri = uri,
                 fileName = name,
@@ -478,23 +781,17 @@ class SentinelService : Service() {
                 onProgress = { progress ->
                     updateProgressNotification(progress, name)
                 },
-                onComplete = { success ->
+                onComplete = { outcome ->
                     restoreDefaultNotification()
-                    if (success) {
-                        Log.i(TAG, "AirWire v3 file transfer completed: $name")
-                        onComplete?.invoke(true)
-                    } else {
-                        Log.w(TAG, "AirWire v3 file transfer failed for $name. Trying legacy fallback...")
-                        sendLegacyFile(uri, name, size, onComplete)
-                    }
+                    cascade.onTransferOutcome(outcome)
                 }
             )
             return
         }
-        sendLegacyFile(uri, name, size, onComplete)
+        sendEncryptedLegacyFile(uri, name, size, onComplete)
     }
 
-    private fun sendLegacyFile(uri: android.net.Uri, name: String, size: Long, onComplete: ((Boolean) -> Unit)? = null) {
+    private fun sendEncryptedLegacyFile(uri: android.net.Uri, name: String, size: Long, onComplete: ((Boolean) -> Unit)? = null) {
         val cachedFile = copyUriToCache(uri, name)
         if (cachedFile == null) {
             Log.e(TAG, "Failed to cache file, cannot send")
@@ -504,7 +801,6 @@ class SentinelService : Service() {
             onComplete?.invoke(false)
             return
         }
-        val cachedUri = android.net.Uri.fromFile(cachedFile)
         val finalSize = if (size > 0) size else cachedFile.length()
 
         val (host, port) = getTargetHostAndPort()
@@ -516,11 +812,9 @@ class SentinelService : Service() {
                 }) { success ->
                     restoreDefaultNotification()
                     if (!success) {
-                        Log.w(TAG, "Local file send failed. Trying WebRTC P2P fallback...")
-                        handler.post {
-                            android.widget.Toast.makeText(this@SentinelService, "Локальная сеть недоступна, пробую P2P туннель...", android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                        sendFileViaWebRTC(cachedFile, name, finalSize, onComplete)
+                        Log.e(TAG, "Encrypted local file send failed for $name")
+                        cachedFile.delete()
+                        onComplete?.invoke(false)
                     } else {
                         cachedFile.delete() // Очищаем кэш после успешной отправки
                         onComplete?.invoke(true)
@@ -613,7 +907,7 @@ class SentinelService : Service() {
         }
     }
 
-    private fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean, onComplete: ((Boolean) -> Unit)? = null) {
+    private suspend fun sendMedia(uri: android.net.Uri, isScreenshot: Boolean, onComplete: ((Boolean) -> Unit)? = null) {
         val (host, port) = getTargetHostAndPort()
         val type = if (isScreenshot) NetworkClient.TYPE_SCREENSHOT else NetworkClient.TYPE_IMAGE
         val isLossless = customServerRelay?.isLosslessMediaEnabled
@@ -627,7 +921,7 @@ class SentinelService : Service() {
         if (isLossless && (hasLocal || hasCustom)) {
             Log.i(TAG, "Lossless photo mode active. Loading uncompressed media from $uri")
             val rawBytes = try {
-                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                imageCompressor.readBytesAsync(contentResolver, uri)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to read raw media bytes for lossless transfer", e)
                 null
@@ -654,7 +948,7 @@ class SentinelService : Service() {
         }
 
         // Standard path: WebP compression
-        val compressed = imageCompressor.compress(contentResolver, uri)
+        val compressed = imageCompressor.compressAsync(contentResolver, uri)
         if (compressed != null) {
             val masterKey = cryptoManager.getSharedSecretBytes()
             val engine = resumableOutboxEngine
@@ -706,9 +1000,11 @@ class SentinelService : Service() {
                 // Fallback: send raw stream
                 Log.w(TAG, "Compression failed, falling back to raw stream for: $uri")
                 try {
-                    val inputStream = contentResolver.openInputStream(uri)
+                    val inputStream = withContext(Dispatchers.IO) {
+                        contentResolver.openInputStream(uri)
+                    }
                     if (inputStream != null) {
-                        val size = inputStream.available().toLong()
+                        val size = withContext(Dispatchers.IO) { inputStream.available().toLong() }
                         networkClient.sendStream(host!!, port!!, type, size, inputStream) {
                             onComplete?.invoke(it)
                         }
@@ -761,36 +1057,35 @@ class SentinelService : Service() {
         uri: android.net.Uri?,
         onComplete: ((Boolean) -> Unit)?
     ) {
-        val payloadToSend = if (bytes.size > 900_000 && uri != null) {
-            Log.i(TAG, "Payload size (${bytes.size} bytes) exceeds Cloud Relay 1MB limit. Compressing to WebP for fallback...")
-            imageCompressor.compress(contentResolver, uri)?.bytes
-        } else {
-            bytes
-        }
-
-        if (payloadToSend != null && payloadToSend.size <= 1_000_000) {
-            cloudRelay.send(type, payloadToSend) { fbSuccess ->
-                if (fbSuccess) Log.i(TAG, "Media sent via Firebase Cloud Relay")
-                else Log.e(TAG, "Firebase Cloud Relay failed to send media")
-                onComplete?.invoke(fbSuccess)
+        mediaScope.launch {
+            val payloadToSend = if (bytes.size > 900_000 && uri != null) {
+                Log.i(TAG, "Payload size (${bytes.size} bytes) exceeds Cloud Relay 1MB limit. Compressing to WebP for fallback...")
+                imageCompressor.compressAsync(contentResolver, uri)?.bytes
+            } else {
+                bytes
             }
-        } else {
-            Log.e(TAG, "Media payload too large for Cloud Relay (>1MB) and compression failed")
-            onComplete?.invoke(false)
+
+            if (payloadToSend != null && payloadToSend.size <= 1_000_000) {
+                cloudRelay.send(type, payloadToSend) { fbSuccess ->
+                    if (fbSuccess) Log.i(TAG, "Media sent via Firebase Cloud Relay")
+                    else Log.e(TAG, "Firebase Cloud Relay failed to send media")
+                    onComplete?.invoke(fbSuccess)
+                }
+            } else {
+                Log.e(TAG, "Media payload too large for Cloud Relay (>1MB) and compression failed")
+                onComplete?.invoke(false)
+            }
         }
     }
 
     // ======== Monitoring setup ========
 
-    private fun setupLogcatWatcher() {
-        logcatWatcher = LogcatWatcher(this)
-        logcatWatcher?.start()
-    }
-
     private fun setupMediaMonitoring() {
-        mediaSentinel = MediaSentinel(this) { uri, isScreenshot ->
+        mediaSentinel = MediaSentinel(this, Dispatchers.IO) { uri, isScreenshot ->
             Log.d(TAG, "New media to sync: $uri, isScreenshot=$isScreenshot")
-            sendMedia(uri, isScreenshot)
+            mediaScope.launch {
+                sendMedia(uri, isScreenshot)
+            }
         }
         mediaSentinel?.start()
     }
@@ -861,6 +1156,11 @@ class SentinelService : Service() {
         }
         
         loadDirectConnectionInfo()
+
+        // Ensure the single discovery owner is running before any transfer wait starts.
+        if (discoveredTarget == null) {
+            setupNsd()
+        }
         
         if (intent?.action == "ACTION_PAIRING_SCANNED") {
             Log.i(TAG, "Pairing scanned, updating direct connection info and clearing mDNS cache")
@@ -868,15 +1168,13 @@ class SentinelService : Service() {
             val explicitPort = intent.getIntExtra("port", 0)
             val explicitRelayUrl = intent.getStringExtra("custom_relay_url")
             if (!explicitIp.isNullOrEmpty() && explicitPort > 0) {
-                directIp = explicitIp
-                directPort = explicitPort
-                Log.i(TAG, "Direct connection info updated from pairing intent: $directIp:$directPort")
+                directEndpoint = LanEndpoint.of(explicitIp, explicitPort)
+                Log.i(TAG, "Direct connection info updated from pairing intent: $explicitIp:$explicitPort")
             }
             if (!explicitRelayUrl.isNullOrEmpty()) {
                 Log.i(TAG, "Custom relay URL configured from pairing intent: $explicitRelayUrl")
             }
-            discoveredHost = null
-            discoveredPort = null
+            clearDiscoveredTarget()
             
             // Перезапуск WebRTC клиента с новым ключом для P2P
             val newSecretBytes = cryptoManager.getSharedSecretBytes()
@@ -910,35 +1208,12 @@ class SentinelService : Service() {
             val uris = intent.getStringArrayListExtra(ShareActivity.EXTRA_URIS)
             if (uris != null && uris.isNotEmpty()) {
                 Log.i(TAG, "Received shared uris in onStartCommand: ${uris.size}")
-                handler.post {
-                    android.widget.Toast.makeText(this, "Начало отправки ${uris.size} файлов...", android.widget.Toast.LENGTH_SHORT).show()
-                }
-                
-                val totalFiles = uris.size
-                var successCount = 0
-                var failCount = 0
-                
-                for (u in uris) {
-                    val uri = android.net.Uri.parse(u)
-                    sendFileOrMedia(uri) { success ->
-                        if (success) successCount++ else failCount++
-                        if (successCount + failCount == totalFiles) {
-                            handler.post {
-                                val msg = if (failCount == 0) "Успешно отправлено $totalFiles файлов" else "Отправлено $successCount из $totalFiles. Ошибок: $failCount"
-                                android.widget.Toast.makeText(this@SentinelService, msg, android.widget.Toast.LENGTH_LONG).show()
-                                Log.i(TAG, "Batch transfer finished. $msg")
-                            }
-                        }
-                    }
-                }
+                sendFileBatch(uris.map { android.net.Uri.parse(it) })
             } else if (text != null) {
                 Log.i(TAG, "Received shared text in onStartCommand")
                 sendText(text)
             }
         }
-        
-        // Refresh NSD discovery
-        setupNsd()
         
         val notification = createNotification()
         
@@ -1027,8 +1302,7 @@ class SentinelService : Service() {
     override fun onDestroy() {
         Log.d(TAG, "Service stopping...")
         mediaSentinel?.stop()
-        logcatWatcher?.stop()
-        logcatWatcher = null
+        mediaScope.cancel()
         nsdHelper?.stopDiscovery()
         handler.removeCallbacksAndMessages(null)
 

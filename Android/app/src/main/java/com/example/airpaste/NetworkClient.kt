@@ -7,6 +7,46 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
 
+/**
+ * Wire framing for the encrypted legacy file channel.
+ *
+ * [type: 0x14][name length: 2 bytes][name: UTF-8][plaintext size: 8 bytes]
+ * followed by repeated chunks of [encrypted frame length: 4 bytes][AES-GCM frame].
+ *
+ * Each AES-GCM frame uses CryptoManager's wire format:
+ * [IV length: 1 byte][IV: 12 bytes][ciphertext + 16-byte tag].
+ */
+internal object EncryptedFileWireFormat {
+    const val CHUNK_SIZE = 64 * 1024
+    const val MAX_ENCRYPTED_CHUNK_SIZE = CHUNK_SIZE + 64
+
+    fun writeMetadata(outputStream: DataOutputStream, filename: String, size: Long) {
+        val nameBytes = filename.toByteArray(Charsets.UTF_8)
+        require(nameBytes.isNotEmpty() && nameBytes.size <= 0xFFFF) {
+            "Filename must be between 1 and 65535 UTF-8 bytes"
+        }
+        require(size >= 0) { "File size must not be negative" }
+
+        outputStream.writeShort(nameBytes.size)
+        outputStream.write(nameBytes)
+        outputStream.writeLong(size)
+    }
+
+    fun writeEncryptedChunk(
+        outputStream: DataOutputStream,
+        plaintext: ByteArray,
+        encrypt: (ByteArray) -> ByteArray?
+    ): Boolean {
+        val encrypted = encrypt(plaintext) ?: return false
+        if (encrypted.isEmpty() || encrypted.size > MAX_ENCRYPTED_CHUNK_SIZE) {
+            return false
+        }
+        outputStream.writeInt(encrypted.size)
+        outputStream.write(encrypted)
+        return true
+    }
+}
+
 class NetworkClient {
 
     companion object {
@@ -18,6 +58,7 @@ class NetworkClient {
         const val TYPE_IMAGE = 0x02.toByte()
         const val TYPE_SCREENSHOT = 0x03.toByte()
         const val TYPE_FILE = 0x04.toByte()
+        const val TYPE_FILE_ENCRYPTED = 0x14.toByte()
         
         // Encrypted types — receiver knows to decrypt these
         const val TYPE_TEXT_ENCRYPTED = 0x11.toByte()
@@ -143,25 +184,30 @@ class NetworkClient {
         onResult: ((Boolean) -> Unit)? = null
     ) {
         executor.execute {
+            val crypto = cryptoManager
+            crypto?.reloadKey()
+            if (crypto == null || !crypto.isKeyAvailable) {
+                Log.e(TAG, "Refusing to send legacy file: no AES-256-GCM key is available")
+                runCatching { inputStream.close() }
+                onResult?.invoke(false)
+                return@execute
+            }
+
             var socket: Socket? = null
             cancelCurrentTransfer = false
             try {
-                Log.d(TAG, "Streaming file to $host:$port...")
+                Log.d(TAG, "Streaming encrypted file to $host:$port...")
                 socket = Socket()
                 socket.connect(InetSocketAddress(host, port), TIMEOUT)
                 
                 val outputStream = DataOutputStream(socket.getOutputStream())
                 
-                // Header
-                outputStream.writeByte(TYPE_FILE.toInt())
+                // The legacy file channel is encrypted-only. Plain TYPE_FILE (0x04)
+                // is never emitted by production code.
+                outputStream.writeByte(TYPE_FILE_ENCRYPTED.toInt())
+                EncryptedFileWireFormat.writeMetadata(outputStream, filename, size)
                 
-                val nameBytes = filename.toByteArray(Charsets.UTF_8)
-                outputStream.writeShort(nameBytes.size)
-                outputStream.write(nameBytes)
-                
-                outputStream.writeLong(size) // 8 bytes size
-                
-                val buffer = ByteArray(8192)
+                val buffer = ByteArray(EncryptedFileWireFormat.CHUNK_SIZE)
                 var bytesRead: Int
                 var totalSent = 0L
                 var lastProgress = -1
@@ -170,7 +216,15 @@ class NetworkClient {
                     if (cancelCurrentTransfer) {
                         throw java.util.concurrent.CancellationException("Transfer cancelled by user")
                     }
-                    outputStream.write(buffer, 0, bytesRead)
+                    val plaintextChunk = if (bytesRead == buffer.size) buffer else buffer.copyOf(bytesRead)
+                    val encryptedChunkWritten = EncryptedFileWireFormat.writeEncryptedChunk(
+                        outputStream = outputStream,
+                        plaintext = plaintextChunk,
+                        encrypt = crypto::encrypt
+                    )
+                    if (!encryptedChunkWritten) {
+                        throw java.io.IOException("AES-256-GCM encryption failed for file chunk")
+                    }
                     totalSent += bytesRead
                     
                     if (size > 0) {
@@ -182,8 +236,12 @@ class NetworkClient {
                     }
                 }
                 outputStream.flush()
-                
-                Log.i(TAG, "File stream sent successfully: $totalSent bytes")
+
+                if (size >= 0 && totalSent != size) {
+                    throw java.io.IOException("File changed while sending: sent $totalSent of $size bytes")
+                }
+
+                Log.i(TAG, "Encrypted file stream sent successfully: $totalSent bytes")
                 onResult?.invoke(true)
             } catch (e: java.util.concurrent.CancellationException) {
                 Log.w(TAG, "Transfer cancelled")

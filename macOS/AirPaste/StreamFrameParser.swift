@@ -60,6 +60,17 @@ public struct AirWireHeader: Sendable, Equatable {
     }
 }
 
+/// Проверенное содержимое кадра FILE_EOF (0x07) из замороженного контракта.
+public struct AirWireFileEofProof: Sendable, Equatable {
+    public let size: UInt64
+    public let sha256: String
+
+    public init(size: UInt64, sha256: String) {
+        self.size = size
+        self.sha256 = sha256
+    }
+}
+
 /// Потоковый конечный автомат (FSM) и кодек кадров AirWire v3 на macOS.
 public final class StreamFrameParser: @unchecked Sendable {
 
@@ -85,6 +96,7 @@ public final class StreamFrameParser: @unchecked Sendable {
     public static let typeMediaScreenshot: UInt8 = 0x04
     public static let typeFileMeta: UInt8 = 0x05
     public static let typeFileChunk: UInt8 = 0x06
+    public static let typeFileEof: UInt8 = 0x07
     public static let typeAckFinal: UInt8 = 0xFD
     public static let typeAck: UInt8 = 0xFE
     public static let typeNackResume: UInt8 = 0xFF
@@ -294,6 +306,196 @@ public final class StreamFrameParser: @unchecked Sendable {
         let decrypted = try AES.GCM.open(sealedBox, using: sessionKey, authenticating: headerData)
 
         return (header, decrypted)
+    }
+
+    /// Парсит канонический JSON FILE_EOF:
+    /// {"v":1,"size":123,"sha256":"<64 hex>"}.
+    /// Отклоняет дубликаты ключей, лишние/отсутствующие поля и невалидный digest.
+    public static func parseFileEofPayload(_ payload: Data) throws -> AirWireFileEofProof {
+        guard let text = String(data: payload, encoding: .utf8) else {
+            throw eofError(1, "FILE_EOF payload is not valid UTF-8")
+        }
+
+        let keys = try topLevelObjectKeys(in: text)
+        let keySet = Set(keys)
+        guard keySet.count == keys.count else {
+            throw eofError(2, "FILE_EOF JSON contains duplicate keys")
+        }
+        guard keySet == ["v", "size", "sha256"] else {
+            throw eofError(
+                3,
+                "FILE_EOF JSON must contain exactly v, size and sha256; got \(keys.sorted())"
+            )
+        }
+
+        struct EofWire: Decodable {
+            let v: Int
+            let size: UInt64
+            let sha256: String
+        }
+
+        let wire: EofWire
+        do {
+            wire = try JSONDecoder().decode(EofWire.self, from: payload)
+        } catch {
+            throw eofError(4, "FILE_EOF JSON fields have invalid types: \(error.localizedDescription)")
+        }
+
+        guard wire.v == 1 else {
+            throw eofError(5, "FILE_EOF unsupported version: \(wire.v)")
+        }
+        guard isSHA256Hex(wire.sha256) else {
+            throw eofError(6, "FILE_EOF sha256 must be 64 hex characters")
+        }
+
+        return AirWireFileEofProof(size: wire.size, sha256: wire.sha256)
+    }
+
+    private static func eofError(_ code: Int, _ message: String) -> NSError {
+        NSError(
+            domain: "AirWireCodec",
+            code: 100 + code,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+
+    private static func isSHA256Hex(_ value: String) -> Bool {
+        let bytes = value.utf8
+        guard bytes.count == 64 else { return false }
+        return bytes.allSatisfy { byte in
+            (0x30...0x39).contains(byte)
+                || (0x61...0x66).contains(byte)
+                || (0x41...0x46).contains(byte)
+        }
+    }
+
+    /// Возвращает ключи верхнего уровня JSON-объекта, сохраняя повторы.
+    private static func topLevelObjectKeys(in text: String) throws -> [String] {
+        let bytes = Array(text.utf8)
+        var index = 0
+
+        func skipWhitespace() {
+            while index < bytes.count, isJSONWhitespace(bytes[index]) {
+                index += 1
+            }
+        }
+
+        func parseString() throws -> String {
+            guard index < bytes.count, bytes[index] == 0x22 else {
+                throw eofError(7, "FILE_EOF JSON expected a string")
+            }
+            let start = index
+            index += 1
+            var escaped = false
+            while index < bytes.count {
+                let byte = bytes[index]
+                if escaped {
+                    escaped = false
+                    index += 1
+                    continue
+                }
+                if byte == 0x5C {
+                    escaped = true
+                    index += 1
+                    continue
+                }
+                if byte == 0x22 {
+                    index += 1
+                    let rawString = Data(bytes[start..<index])
+                    do {
+                        return try JSONDecoder().decode(String.self, from: rawString)
+                    } catch {
+                        throw eofError(8, "FILE_EOF JSON contains an invalid string")
+                    }
+                }
+                index += 1
+            }
+            throw eofError(9, "FILE_EOF JSON contains an unterminated string")
+        }
+
+        func skipValue() throws {
+            guard index < bytes.count else {
+                throw eofError(10, "FILE_EOF JSON value is missing")
+            }
+            if bytes[index] == 0x22 {
+                _ = try parseString()
+                return
+            }
+
+            var depth = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                if byte == 0x22 {
+                    _ = try parseString()
+                    continue
+                }
+                if byte == 0x7B || byte == 0x5B { // { [
+                    depth += 1
+                    index += 1
+                    continue
+                }
+                if byte == 0x7D || byte == 0x5D { // } ]
+                    if depth == 0 {
+                        return
+                    }
+                    depth -= 1
+                    index += 1
+                    continue
+                }
+                if depth == 0 && byte == 0x2C { // ,
+                    return
+                }
+                index += 1
+            }
+        }
+
+        skipWhitespace()
+        guard index < bytes.count, bytes[index] == 0x7B else {
+            throw eofError(11, "FILE_EOF payload must be a JSON object")
+        }
+        index += 1
+
+        var keys: [String] = []
+        skipWhitespace()
+        if index < bytes.count, bytes[index] == 0x7D {
+            index += 1
+        } else {
+            while true {
+                skipWhitespace()
+                keys.append(try parseString())
+                skipWhitespace()
+                guard index < bytes.count, bytes[index] == 0x3A else {
+                    throw eofError(12, "FILE_EOF JSON key must be followed by ':'")
+                }
+                index += 1
+                skipWhitespace()
+                try skipValue()
+                skipWhitespace()
+
+                guard index < bytes.count else {
+                    throw eofError(13, "FILE_EOF JSON object is not terminated")
+                }
+                if bytes[index] == 0x2C {
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x7D {
+                    index += 1
+                    break
+                }
+                throw eofError(14, "FILE_EOF JSON expected ',' or '}'")
+            }
+        }
+
+        skipWhitespace()
+        guard index == bytes.count else {
+            throw eofError(15, "FILE_EOF JSON has trailing data")
+        }
+        return keys
+    }
+
+    private static func isJSONWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
     /// Вспомогательный метод сборки контрольных кадров (ACK, ACK_FINAL, NACK_RESUME).

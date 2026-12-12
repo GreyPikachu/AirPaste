@@ -1,8 +1,150 @@
 import Foundation
 import Network
+import CryptoKit
 import os
 import UserNotifications
 import Combine
+
+// MARK: - Incoming File Destination
+
+/// Shared filename, containment, staging and collision policy for the legacy
+/// TCP and WebRTC receivers. Both receivers route every network-provided name
+/// through `prepare` and commit staging through `commit`.
+enum IncomingFileDestination {
+    struct Prepared {
+        let transferId: UUID
+        let filename: String
+        let stagingURL: URL
+        let destinationURL: URL
+        let fileHandle: FileHandle
+    }
+
+    /// Applies `SafeFilename`, verifies containment and opens a staging file.
+    static func prepare(rawName: String, transferId: UUID, saveDirectory: URL) throws -> Prepared {
+        let safeName = SafeFilename.sanitize(rawName, transferId: transferId)
+        guard let destination = SafeFilename.destination(for: safeName, in: saveDirectory) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+
+        try FileManager.default.createDirectory(at: saveDirectory, withIntermediateDirectories: true)
+        let staging = stagingURL(for: transferId, in: saveDirectory)
+        if !FileManager.default.fileExists(atPath: staging.path) {
+            FileManager.default.createFile(atPath: staging.path, contents: nil)
+        }
+        let handle = try FileHandle(forWritingTo: staging)
+        return Prepared(
+            transferId: transferId,
+            filename: safeName,
+            stagingURL: staging,
+            destinationURL: destination,
+            fileHandle: handle
+        )
+    }
+
+    static func stagingURL(for transferId: UUID, in saveDirectory: URL) -> URL {
+        saveDirectory.appendingPathComponent(".airpaste_staging_\(transferId.uuidString)")
+    }
+
+    /// Atomically moves staging into the first free collision-safe name.
+    /// A failed no-overwrite move is the serialization point, so concurrent
+    /// commits cannot both claim the same destination.
+    static func commit(stagingURL: URL, preferredName: String, saveDirectory: URL) throws -> URL {
+        guard let firstCandidate = SafeFilename.destination(for: preferredName, in: saveDirectory) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+
+        var candidate = firstCandidate
+        var suffix = 0
+        while true {
+            do {
+                try FileManager.default.moveItem(at: stagingURL, to: candidate)
+                return candidate
+            } catch {
+                guard isDestinationExistsError(error) else { throw error }
+                suffix += 1
+                let nextName = suffixedName(preferredName, suffix: suffix)
+                guard let next = SafeFilename.destination(for: nextName, in: saveDirectory) else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                candidate = next
+            }
+        }
+    }
+
+    private static func suffixedName(_ name: String, suffix: Int) -> String {
+        let nsName = name as NSString
+        let ext = nsName.pathExtension
+        let base = nsName.deletingPathExtension
+        let suffixText = " (\(suffix))"
+        let extensionText = ext.isEmpty ? "" : ".\(ext)"
+        let fixedBytes = suffixText.utf8.count + extensionText.utf8.count
+
+        guard fixedBytes < SafeFilename.maxUTF8Bytes else {
+            // Pathological extension: keep the unique suffix instead of overflowing.
+            let suffixOnly = "file\(suffixText)"
+            let baseBudget = SafeFilename.maxUTF8Bytes - suffixOnly.utf8.count
+            return utf8Prefix(base, maxBytes: baseBudget) + suffixOnly
+        }
+
+        let baseBudget = SafeFilename.maxUTF8Bytes - fixedBytes
+        let basePrefix = utf8Prefix(base, maxBytes: baseBudget)
+        return basePrefix + suffixText + extensionText
+    }
+
+    private static func utf8Prefix(_ value: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        var result = ""
+        var usedBytes = 0
+        for character in value {
+            let bytes = String(character).utf8.count
+            if usedBytes + bytes > maxBytes { break }
+            result.append(character)
+            usedBytes += bytes
+        }
+        return result
+    }
+
+    private static func isDestinationExistsError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteFileExistsError {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain,
+           underlying.code == Int(EEXIST) {
+            return true
+        }
+        return false
+    }
+}
+
+/// Parser/decryptor for the encrypted legacy file channel (type 0x14).
+///
+/// Android sends repeated [encrypted frame length: 4 bytes][AES-GCM frame].
+/// Each AES-GCM frame is [IV length: 1 byte][IV: 12 bytes][ciphertext + tag].
+enum LegacyEncryptedFileChunk {
+    static let maxEncryptedChunkBytes = 64 * 1024 + 64
+
+    static func decodeLength(_ data: Data) -> Int? {
+        guard data.count == 4 else { return nil }
+        let length = data.withUnsafeBytes {
+            Int($0.loadUnaligned(as: UInt32.self).bigEndian)
+        }
+        guard length > 0 && length <= maxEncryptedChunkBytes else { return nil }
+        return length
+    }
+
+    static func decrypt(_ frame: Data, using key: SymmetricKey) -> Data? {
+        guard frame.count > 1, frame[frame.startIndex] == 12 else { return nil }
+        let combined = frame.subdata(in: (frame.startIndex + 1)..<frame.endIndex)
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(sealedBox, using: key)
+        } catch {
+            return nil
+        }
+    }
+}
 
 class FileTransferManager: ObservableObject {
     static let shared = FileTransferManager()
@@ -59,44 +201,60 @@ class FileTransferManager: ObservableObject {
     }
     
     func startTransfer(connection: NWConnection, filename: String, expectedSize: Int64, type: NetworkService.PacketType) {
-        let transfer = Transfer(filename: filename, expectedSize: expectedSize)
+        let transferId = UUID()
+        let prepared: IncomingFileDestination.Prepared
+        do {
+            prepared = try IncomingFileDestination.prepare(
+                rawName: filename,
+                transferId: transferId,
+                saveDirectory: saveDirectory
+            )
+        } catch {
+            logger.error("Rejected unsafe incoming filename \(filename.debugDescription): \(error.localizedDescription)")
+            connection.cancel()
+            return
+        }
+
+        // Validated destination component.
+        let safeFilename = prepared.destinationURL.lastPathComponent
+        let transfer = Transfer(id: prepared.transferId, filename: safeFilename, expectedSize: expectedSize)
         
         DispatchQueue.main.async {
             self.activeTransfers.append(transfer)
             NotificationCenter.default.post(name: .transferDidStart, object: nil)
         }
         
-        var destinationURL = saveDirectory.appendingPathComponent(filename)
-        var counter = 1
-        while FileManager.default.fileExists(atPath: destinationURL.path) {
-            let nameExt = (filename as NSString).pathExtension
-            let nameBase = (filename as NSString).deletingPathExtension
-            let newName = nameExt.isEmpty ? "\(nameBase) (\(counter))" : "\(nameBase) (\(counter)).\(nameExt)"
-            destinationURL = saveDirectory.appendingPathComponent(newName)
-            counter += 1
-        }
-        
-        // Staging file for Two-Phase Atomic Commit
-        let stagingURL = saveDirectory.appendingPathComponent(".\(filename).airpaste_staging_\(transfer.id.uuidString)")
-        FileManager.default.createFile(atPath: stagingURL.path, contents: nil, attributes: nil)
-        guard let fileHandle = try? FileHandle(forWritingTo: stagingURL) else {
-            logger.error("Failed to open file handle for writing: \(stagingURL.path)")
-            connection.cancel()
-            DispatchQueue.main.async {
-                self.activeTransfers.removeAll { $0.id == transfer.id }
-            }
-            return
-        }
+        // Staging file for Two-Phase Atomic Commit, derived only from the transfer id.
+        let fileHandle = prepared.fileHandle
+        let stagingURL = prepared.stagingURL
+        let destinationURL = prepared.destinationURL
         
         transferQueue.async {
             self.activeConnections[transfer.id] = connection
             self.activeFileHandles[transfer.id] = fileHandle
             self.activeStagingURLs[transfer.id] = stagingURL
             self.activeDestinationURLs[transfer.id] = destinationURL
-            self.resetWatchdog(for: transfer.id, filename: filename)
+            self.resetWatchdog(for: transfer.id, filename: safeFilename)
         }
         
-        receiveChunk(connection: connection, transferId: transfer.id, fileHandle: fileHandle, expectedSize: expectedSize, receivedSize: 0)
+        if type == .fileEncrypted {
+            if expectedSize <= 0 {
+                finishTransfer(transferId: transfer.id, fileHandle: fileHandle, connection: connection, success: true)
+            } else {
+                receiveEncryptedChunk(
+                    connection: connection,
+                    transferId: transfer.id,
+                    fileHandle: fileHandle,
+                    expectedSize: expectedSize,
+                    receivedSize: 0
+                )
+            }
+        } else if type == .file {
+            logger.error("Refusing plaintext legacy file transfer for \(filename.debugDescription)")
+            finishTransfer(transferId: transfer.id, fileHandle: fileHandle, connection: connection, success: false)
+        } else {
+            receiveChunk(connection: connection, transferId: transfer.id, fileHandle: fileHandle, expectedSize: expectedSize, receivedSize: 0)
+        }
     }
     
     private func resetWatchdog(for transferId: UUID, filename: String) {
@@ -128,6 +286,107 @@ class FileTransferManager: ObservableObject {
             // Unknown size, read until complete
             connection.receive(minimumIncompleteLength: 1, maximumLength: 1024 * 1024) { [weak self] content, _, isComplete, error in
                 self?.handleReceivedData(content: content, isComplete: isComplete, error: error, connection: connection, transferId: transferId, fileHandle: fileHandle, expectedSize: expectedSize, receivedSize: receivedSize)
+            }
+        }
+    }
+
+    private func receiveEncryptedChunk(
+        connection: NWConnection,
+        transferId: UUID,
+        fileHandle: FileHandle,
+        expectedSize: Int64,
+        receivedSize: Int64
+    ) {
+        if receivedSize >= expectedSize {
+            finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: true)
+            return
+        }
+
+        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] content, _, isComplete, error in
+            guard let self = self else { return }
+
+            guard let lengthData = content,
+                  let encryptedLength = LegacyEncryptedFileChunk.decodeLength(lengthData) else {
+                if let error = error {
+                    self.logger.error("Encrypted file length receive error: \(error.localizedDescription)")
+                } else if isComplete {
+                    self.logger.error("Encrypted file stream ended while reading chunk length")
+                } else {
+                    self.logger.error("Invalid encrypted file chunk length")
+                }
+                self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
+                return
+            }
+
+            connection.receive(minimumIncompleteLength: encryptedLength, maximumLength: encryptedLength) { [weak self] content, _, isComplete, error in
+                guard let self = self else { return }
+
+                guard let encryptedFrame = content, encryptedFrame.count == encryptedLength else {
+                    if let error = error {
+                        self.logger.error("Encrypted file chunk receive error: \(error.localizedDescription)")
+                    } else if isComplete {
+                        self.logger.error("Encrypted file stream ended inside a chunk")
+                    }
+                    self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
+                    return
+                }
+
+                guard let key = SecurityManager.shared.currentKey,
+                      let plaintext = LegacyEncryptedFileChunk.decrypt(encryptedFrame, using: key),
+                      !plaintext.isEmpty else {
+                    self.logger.error("Failed to decrypt legacy file chunk for transfer \(transferId.uuidString)")
+                    self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
+                    return
+                }
+
+                let remaining = expectedSize - receivedSize
+                guard Int64(plaintext.count) <= remaining else {
+                    self.logger.error("Encrypted file chunk exceeds declared size for \(transferId.uuidString)")
+                    self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
+                    return
+                }
+
+                do {
+                    try fileHandle.write(contentsOf: plaintext)
+                } catch {
+                    self.logger.error("Failed to write decrypted file chunk: \(error.localizedDescription)")
+                    self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: false)
+                    return
+                }
+
+                let newReceivedSize = receivedSize + Int64(plaintext.count)
+                self.touchTransfer(transferId)
+                let now = Date()
+                let lastUpdate = self.lastUIUpdate[transferId] ?? .distantPast
+                if now.timeIntervalSince(lastUpdate) > 0.1 || newReceivedSize >= expectedSize {
+                    self.lastUIUpdate[transferId] = now
+                    DispatchQueue.main.async {
+                        if let index = self.activeTransfers.firstIndex(where: { $0.id == transferId }) {
+                            self.activeTransfers[index].receivedSize = newReceivedSize
+                        }
+                    }
+                }
+
+                if newReceivedSize >= expectedSize {
+                    self.finishTransfer(transferId: transferId, fileHandle: fileHandle, connection: connection, success: true)
+                } else {
+                    self.receiveEncryptedChunk(
+                        connection: connection,
+                        transferId: transferId,
+                        fileHandle: fileHandle,
+                        expectedSize: expectedSize,
+                        receivedSize: newReceivedSize
+                    )
+                }
+            }
+        }
+    }
+
+    private func touchTransfer(_ transferId: UUID) {
+        transferQueue.async { [weak self] in
+            guard let self = self, self.activeConnections[transferId] != nil else { return }
+            if let transfer = self.activeTransfers.first(where: { $0.id == transferId }) {
+                self.resetWatchdog(for: transferId, filename: transfer.filename)
             }
         }
     }
@@ -203,15 +462,19 @@ class FileTransferManager: ObservableObject {
                 self.logger.error("Error closing file handle: \(error.localizedDescription)")
             }
             
+            var committedURL: URL?
             if success, let staging = stagingURL, let destination = destinationURL {
                 do {
-                    if FileManager.default.fileExists(atPath: destination.path) {
-                        try FileManager.default.removeItem(at: destination)
-                    }
-                    try FileManager.default.moveItem(at: staging, to: destination)
-                    self.logger.info("Successfully committed staging file to: \(destination.path)")
+                    let committed = try IncomingFileDestination.commit(
+                        stagingURL: staging,
+                        preferredName: destination.lastPathComponent,
+                        saveDirectory: destination.deletingLastPathComponent()
+                    )
+                    committedURL = committed
+                    self.logger.info("Successfully committed staging file to: \(committed.path)")
                 } catch {
                     self.logger.error("Failed to commit staging file: \(error.localizedDescription)")
+                    try? FileManager.default.removeItem(at: staging)
                 }
             } else if let staging = stagingURL {
                 try? FileManager.default.removeItem(at: staging)
@@ -221,13 +484,13 @@ class FileTransferManager: ObservableObject {
             self.lastUIUpdate.removeValue(forKey: transferId)
             connection.cancel()
             
+            let finalURL = committedURL
             DispatchQueue.main.async {
                 if let index = self.activeTransfers.firstIndex(where: { $0.id == transferId }) {
                     let filename = self.activeTransfers[index].filename
-                    let finalURL = destinationURL ?? self.saveDirectory.appendingPathComponent(filename)
                     self.activeTransfers.remove(at: index)
                     
-                    if success {
+                    if success, let finalURL = finalURL {
                         NotificationCenter.default.post(name: .didUpdateClipboardHistory, object: HistoryItem(text: "Файл: \(filename)", fileURL: finalURL))
                         self.showNotification(title: "Файл получен", body: filename)
                     } else {

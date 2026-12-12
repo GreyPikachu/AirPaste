@@ -7,6 +7,10 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * In-memory image compression utility for AirPaste.
@@ -14,8 +18,15 @@ import java.io.ByteArrayOutputStream
  * Loads an image from a content URI, optionally resizes it to fit within
  * [MAX_DIMENSION] pixels on the longest side, and compresses it to WebP format.
  * All processing happens in memory to avoid disk I/O latency.
+ *
+ * Callers on the Android main looper must use [readBytesAsync] / [compressAsync],
+ * which move the blocking stream read, decode, resize and WebP compression onto
+ * [ioDispatcher]. The synchronous [compress] entry point remains available for
+ * tests and non-UI callers.
  */
-class ImageCompressor {
+class ImageCompressor(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
 
     companion object {
         private const val TAG = "ImageCompressor"
@@ -45,6 +56,24 @@ class ImageCompressor {
         val compressedSize: Int,
         val compressionTimeMs: Long
     )
+
+    /**
+     * Testable seam for all blocking media work. The supplied block is always
+     * executed on [ioDispatcher], never inline on the caller (main) thread.
+     */
+    internal suspend fun <T> processOffMain(block: () -> T): T =
+        withContext(ioDispatcher) { block() }
+
+    /** Reads raw media bytes off the caller thread. */
+    suspend fun readBytesAsync(contentResolver: ContentResolver, uri: Uri): ByteArray? =
+        readBytesOffMain { contentResolver.openInputStream(uri) }
+
+    internal suspend fun readBytesOffMain(openStream: () -> InputStream?): ByteArray? =
+        processOffMain { openStream()?.use { it.readBytes() } }
+
+    /** Decodes, resizes and WebP-compresses the image off the caller thread. */
+    suspend fun compressAsync(contentResolver: ContentResolver, uri: Uri): CompressedImage? =
+        processOffMain { compress(contentResolver, uri) }
 
     /**
      * Compresses an image from a content URI.

@@ -38,6 +38,7 @@ class WebRTCManager: NSObject {
     private var receivedBytes: Int64 = 0
     private var fileHandle: FileHandle?
     private var destinationURL: URL?
+    private var stagingURL: URL?
     private var webrtcTransferId: UUID?
     
     private override init() {
@@ -199,28 +200,40 @@ class WebRTCManager: NSObject {
             logger.error("Missing name or size in metadata: \(json)")
             return
         }
-        
-        incomingFileName = name
-        incomingFileSize = size
-        receivedBytes = 0
-        
+
         let saveDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AirPaste", isDirectory: true)
-        try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
-        destinationURL = saveDir.appendingPathComponent(name)
-        
-        FileManager.default.createFile(atPath: destinationURL!.path, contents: nil)
-        fileHandle = try? FileHandle(forWritingTo: destinationURL!)
+        let transferId = UUID()
+        let prepared: IncomingFileDestination.Prepared
+        do {
+            prepared = try IncomingFileDestination.prepare(
+                rawName: name,
+                transferId: transferId,
+                saveDirectory: saveDir
+            )
+        } catch {
+            logger.error("Rejected unsafe WebRTC filename \(name.debugDescription): \(error.localizedDescription)")
+            return
+        }
+
+        // Use the validated destination component, not the raw network name.
+        let safeFilename = prepared.destinationURL.lastPathComponent
+        incomingFileName = safeFilename
+        incomingFileSize = size
+        receivedBytes = 0
+        destinationURL = prepared.destinationURL
+        stagingURL = prepared.stagingURL
+        fileHandle = prepared.fileHandle
         
         // Register with FileTransferManager for UI progress
-        let transfer = FileTransferManager.Transfer(filename: name, expectedSize: size)
+        let transfer = FileTransferManager.Transfer(id: transferId, filename: safeFilename, expectedSize: size)
         webrtcTransferId = transfer.id
         DispatchQueue.main.async {
             FileTransferManager.shared.activeTransfers.append(transfer)
             NotificationCenter.default.post(name: .transferDidStart, object: nil)
         }
         
-        logger.info("Ready to receive file via P2P: \(name) (\(size) bytes)")
+        logger.info("Ready to receive file via P2P: \(safeFilename) (\(size) bytes)")
         
         // Send ACK back to Android so it starts sending chunks
         let ackJson = "{\"type\":\"ack\"}"
@@ -261,14 +274,38 @@ class WebRTCManager: NSObject {
     }
     
     private func finishReceiving(success: Bool) {
+        guard fileHandle != nil || stagingURL != nil else { return }
+
         if #available(macOS 10.15, *) {
             try? fileHandle?.close()
         } else {
             fileHandle?.closeFile()
         }
         fileHandle = nil
-        
-        if success, let url = destinationURL, let name = incomingFileName {
+
+        var committedURL: URL?
+        if success, let staging = stagingURL, let destination = destinationURL {
+            do {
+                committedURL = try IncomingFileDestination.commit(
+                    stagingURL: staging,
+                    preferredName: destination.lastPathComponent,
+                    saveDirectory: destination.deletingLastPathComponent()
+                )
+            } catch {
+                logger.error("Failed to commit WebRTC staging file: \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: staging)
+            }
+        } else if let staging = stagingURL {
+            try? FileManager.default.removeItem(at: staging)
+        }
+        stagingURL = nil
+        destinationURL = nil
+
+        let receivedName = incomingFileName
+        incomingFileSize = 0
+        receivedBytes = 0
+
+        if let url = committedURL, let name = receivedName {
             logger.info("File received via WebRTC P2P: \(name)")
             DispatchQueue.main.async { [weak self] in
                 // Remove from active transfers
@@ -309,6 +346,10 @@ class WebRTCManager: NSObject {
             self.incomingFileSize = 0
             self.receivedBytes = 0
             self.fileHandle = nil
+            if let staging = self.stagingURL {
+                try? FileManager.default.removeItem(at: staging)
+            }
+            self.stagingURL = nil
             self.destinationURL = nil
             self.logger.info("WebRTC connection cleaned up (listeners still active)")
         }
@@ -327,6 +368,10 @@ class WebRTCManager: NSObject {
             self.incomingFileSize = 0
             self.receivedBytes = 0
             self.fileHandle = nil
+            if let staging = self.stagingURL {
+                try? FileManager.default.removeItem(at: staging)
+            }
+            self.stagingURL = nil
             self.destinationURL = nil
             self.logger.info("WebRTC resources cleaned up")
         }

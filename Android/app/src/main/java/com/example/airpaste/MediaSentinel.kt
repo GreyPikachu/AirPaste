@@ -10,6 +10,15 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import java.util.LinkedHashSet
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Отказоустойчивый наблюдатель за медиа-хранилищем Android (MediaStore).
@@ -20,9 +29,14 @@ import java.util.LinkedHashSet
  * 3. Фильтрация старых медиа-файлов (> 30 секунд от момента создания).
  * 4. LRU-дедупликация (исключение повторной отправки одного скриншота).
  * 5. Разрешение generic URI коллекции в конкретный Uri элемента.
+ *
+ * ContentObserver работает на main looper и только проверяет URI/ставит задачу.
+ * Все запросы к MediaStore, cursor reads и проверки потока выполняются на
+ * [ioDispatcher], поэтому main looper не блокируется.
  */
 class MediaSentinel(
     private val context: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val onMediaCaptured: (Uri, Boolean) -> Unit
 ) : ContentObserver(Handler(Looper.getMainLooper())) {
 
@@ -34,7 +48,9 @@ class MediaSentinel(
         private const val LRU_CAPACITY = 25
     }
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val processingScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val processingMutex = Mutex()
+    private val stateLock = Any()
     private val processedIds = LinkedHashSet<Long>()
     private val activeRetries = mutableSetOf<Long>()
 
@@ -48,10 +64,21 @@ class MediaSentinel(
         }
 
         Log.d(TAG, "Media change detected: $uri")
-        processMediaUri(uri, retryCount = 0)
+        // ContentObserver runs on the main looper. Only enqueue detection here;
+        // MediaStore queries and stream checks must stay off the UI thread.
+        processingScope.launch {
+            processMediaUri(uri, retryCount = 0)
+        }
     }
 
-    private fun processMediaUri(uri: Uri, retryCount: Int) {
+    private suspend fun processMediaUri(uri: Uri, retryCount: Int, retryId: Long? = null) = processingMutex.withLock {
+        if (retryId != null) {
+            synchronized(stateLock) { activeRetries.remove(retryId) }
+        }
+        processMediaUriLocked(uri, retryCount)
+    }
+
+    private fun processMediaUriLocked(uri: Uri, retryCount: Int) {
         if (retryCount >= MAX_RETRIES) {
             Log.w(TAG, "Max retries reached for media: $uri, dropping")
             return
@@ -89,7 +116,7 @@ class MediaSentinel(
                 val specificUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
 
                 // 1. Дедупликация: не обрабатывать повторно уже отправленные медиа
-                if (processedIds.contains(id)) {
+                if (synchronized(stateLock) { processedIds.contains(id) }) {
                     Log.d(TAG, "Media item $id already processed, skipping")
                     return
                 }
@@ -154,12 +181,14 @@ class MediaSentinel(
                         relPath.contains("screenshot", ignoreCase = true)
 
                 // 7. Добавление в LRU кэш
-                activeRetries.remove(id)
-                if (processedIds.size >= LRU_CAPACITY) {
-                    val oldest = processedIds.iterator().next()
-                    processedIds.remove(oldest)
+                synchronized(stateLock) {
+                    activeRetries.remove(id)
+                    if (processedIds.size >= LRU_CAPACITY) {
+                        val oldest = processedIds.iterator().next()
+                        processedIds.remove(oldest)
+                    }
+                    processedIds.add(id)
                 }
-                processedIds.add(id)
 
                 Log.i(TAG, "Media ready for capture: id=$id, uri=$specificUri, size=$size bytes, isScreenshot=$isScreenshot")
                 onMediaCaptured(specificUri, isScreenshot)
@@ -170,13 +199,20 @@ class MediaSentinel(
     }
 
     private fun scheduleRetry(uri: Uri, id: Long, nextRetry: Int) {
-        if (activeRetries.contains(id)) return
-        activeRetries.add(id)
+        val scheduled = synchronized(stateLock) {
+            if (activeRetries.contains(id)) {
+                false
+            } else {
+                activeRetries.add(id)
+                true
+            }
+        }
+        if (!scheduled) return
 
-        handler.postDelayed({
-            activeRetries.remove(id)
-            processMediaUri(uri, nextRetry)
-        }, RETRY_DELAY_MS)
+        processingScope.launch {
+            delay(RETRY_DELAY_MS)
+            processMediaUri(uri, nextRetry, retryId = id)
+        }
     }
 
     fun start() {
@@ -189,8 +225,8 @@ class MediaSentinel(
     }
 
     fun stop() {
-        handler.removeCallbacksAndMessages(null)
-        activeRetries.clear()
+        processingScope.cancel()
+        synchronized(stateLock) { activeRetries.clear() }
         context.contentResolver.unregisterContentObserver(this)
         Log.d(TAG, "Media monitoring stopped")
     }

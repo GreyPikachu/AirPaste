@@ -107,6 +107,23 @@ public actor AirWireReceiverActor {
                     using: masterKey
                 )
 
+            case .failed(let byteOffset, let fileName):
+                await MainActor.run {
+                    FileTransferManager.shared.completeAirWireTransfer(
+                        id: transferId,
+                        success: false,
+                        finalURL: nil,
+                        fileName: fileName
+                    )
+                }
+                return StreamFrameParser.buildControlFrame(
+                    frameType: StreamFrameParser.typeAckFinal,
+                    transferId: transferId,
+                    byteOffset: byteOffset,
+                    payload: Data([0x00]),
+                    using: masterKey
+                )
+
             case .completed(let success, let finalURL, let fileName):
                 await MainActor.run {
                     FileTransferManager.shared.completeAirWireTransfer(id: transferId, success: success, finalURL: finalURL, fileName: fileName)
@@ -115,11 +132,32 @@ public actor AirWireReceiverActor {
                 return StreamFrameParser.buildControlFrame(
                     frameType: StreamFrameParser.typeAckFinal,
                     transferId: transferId,
-                    byteOffset: header.byteOffset,
+                    byteOffset: header.byteOffset + UInt64(payload.count),
                     payload: statusByte,
                     using: masterKey
                 )
             }
+
+        case StreamFrameParser.typeFileEof:
+            let eofResult = await FileTransferResumeTracker.shared.verifyEofAndCommit(
+                header: header,
+                eofPayload: payload
+            )
+            await MainActor.run {
+                FileTransferManager.shared.completeAirWireTransfer(
+                    id: transferId,
+                    success: eofResult.success,
+                    finalURL: eofResult.finalURL,
+                    fileName: eofResult.fileName
+                )
+            }
+            return StreamFrameParser.buildControlFrame(
+                frameType: StreamFrameParser.typeAckFinal,
+                transferId: transferId,
+                byteOffset: eofResult.byteOffset,
+                payload: Data([eofResult.success ? 0x01 : 0x00]),
+                using: masterKey
+            )
 
         default:
             return nil

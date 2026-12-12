@@ -43,9 +43,12 @@ object AirWireCodec {
     const val TYPE_MEDIA_SCREENSHOT: Byte = 0x04
     const val TYPE_FILE_META: Byte = 0x05
     const val TYPE_FILE_CHUNK: Byte = 0x06
+    const val TYPE_FILE_EOF: Byte = 0x07
     const val TYPE_ACK_FINAL: Byte = 0xFD.toByte()
     const val TYPE_ACK: Byte = 0xFE.toByte()
     const val TYPE_NACK_RESUME: Byte = 0xFF.toByte()
+
+    private val SHA256_HEX = Regex("^[0-9a-f]{64}$")
 
     data class FrameHeader(
         val version: Int = PROTOCOL_VERSION,
@@ -242,5 +245,75 @@ object AirWireCodec {
             payload = payload,
             flags = FLAG_URGENT
         )
+    }
+
+    /**
+     * Canonical FILE_META v1:
+     * {"v":1,"name":"...","size":123,"sha256":null}
+     *
+     * The name is escaped by a real JSON string serializer (quotes, backslashes and
+     * all U+0000..U+001F control characters). At META time the digest is unknown
+     * because the sender must not pre-read the file; it is delivered in FILE_EOF.
+     */
+    fun encodeFileMetaJson(
+        fileName: String,
+        size: Long,
+        sha256: String? = null
+    ): ByteArray {
+        require(size >= 0L) { "File size must be non-negative: $size" }
+        val digestJson = if (sha256 == null) {
+            "null"
+        } else {
+            require(SHA256_HEX.matches(sha256)) {
+                "FILE_META sha256 must be 64 lowercase hex characters"
+            }
+            canonicalJsonString(sha256)
+        }
+        val json = "{\"v\":1,\"name\":${canonicalJsonString(fileName)}," +
+            "\"size\":$size,\"sha256\":$digestJson}"
+        return json.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Canonical FILE_EOF v1:
+     * {"v":1,"size":123,"sha256":"<64 lowercase hex chars>"}
+     */
+    fun encodeFileEofJson(size: Long, sha256: String): ByteArray {
+        require(size >= 0L) { "File size must be non-negative: $size" }
+        require(SHA256_HEX.matches(sha256)) {
+            "FILE_EOF sha256 must be 64 lowercase hex characters"
+        }
+        val json = "{\"v\":1,\"size\":$size,\"sha256\":${canonicalJsonString(sha256)}}"
+        return json.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * RFC 8259 JSON string encoder. Non-ASCII text stays as raw UTF-8, matching the
+     * frozen contract examples for Cyrillic filenames.
+     */
+    private fun canonicalJsonString(value: String): String {
+        val out = StringBuilder(value.length + 2)
+        out.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> out.append("\\\"")
+                '\\' -> out.append("\\\\")
+                '\b' -> out.append("\\b")
+                '\u000C' -> out.append("\\f")
+                '\n' -> out.append("\\n")
+                '\r' -> out.append("\\r")
+                '\t' -> out.append("\\t")
+                else -> {
+                    if (ch < ' ') {
+                        out.append("\\u")
+                        out.append(ch.code.toString(16).padStart(4, '0'))
+                    } else {
+                        out.append(ch)
+                    }
+                }
+            }
+        }
+        out.append('"')
+        return out.toString()
     }
 }
