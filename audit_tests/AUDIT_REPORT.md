@@ -72,7 +72,7 @@ blind binary forwarding между двумя ролями в комнате.
 | AUD-10 | **P1** | `server/relay.go:160-164` | BUG | `register` синхронно вызывает `oldClient.conn.Close()` до отправки `init` новому сокету. Close-handshake занимает до ~5 с; новое соединение всё это время не получает `init`/presence. | Reconnect macOS: новый `init` пришёл через `5.002 s`. | `TestReplacementMacInitIsNotBlockedByOldSocket` — FAIL: `5.00231075s`. | Закрывать старый сокет в отдельной goroutine; новый `init` отправлять сразу. |
 | AUD-11 | **P2** | `server/relay.go:169-187` | BUG | `unregister` не проверяет, заменён ли клиент. Старый сокет после supersede публикует `offline`, хотя новый уже online. | Android получает `macos offline`, затем `macos online`; при ином планировании останется offline. | `TestSupersededMacSocketDoesNotEmitFalseOffline` — FAIL. | Публиковать `offline` только если `room.peers[role]` всё ещё равен уходящему клиенту; либо не публиковать при supersede. |
 | AUD-12 | **P1** | `server/airpaste-relay.service:9`; `relay.go:202-204,270`; `CustomServerRelay.kt:37`; `CustomServerRelay.swift:43`; `AndroidManifest.xml:30`; `Info.plist:5-8` | SECURITY / DESIGN | Публичный relay по умолчанию без токена, принимает `Origin: *`, клиенты по умолчанию ходят по `ws://45.91.248.78:8765`; Android разрешает cleartext глобально, macOS — arbitrary ATS. | `Hub("")` принимает запрос без токена и с `Origin: https://evil.example`. | `TestUnauthenticatedRelayRejectsCrossOriginClient` — FAIL; contract checks для service/Origin/ws — FAIL. | Сделать токен обязательным и генерируемым при установке; WSS + pin/TOFU; allowlist Origin; `allowCleartextTraffic` только для debug/local; убрать публичный IP из дефолта. |
-| AUD-13 | **P1** | `macOS/AirPaste/SettingsView.swift:845-850`; Git history `79f1f05`, `6f2b02b` | SECURITY / DESIGN | Рекомендуемые Firestore rules: `allow read, write: if true` для всей комнаты. Firebase API keys/android app id остаются в истории Git. Ключ сам по себе не секрет, но вместе с allow-all правилами это даёт произвольную запись/удаление/сжигание квоты. | `git show 79f1f05:...` содержит `AIza...`; rules не требуют auth/App Check. | `contract_tests.py` — FAIL для rules и Git history. | Rules с Firebase Auth/App Check и проверкой ownership комнаты; ротировать/ограничить ключи; очистить историю (`git filter-repo`) после ротации. |
+| AUD-13 | **P1** | `macOS/AirPaste/SettingsView.swift:845-850`; Git history `79f1f05`, `6f2b02b` | SECURITY / DESIGN | На момент аудита рекомендуемые Firestore rules были `allow read, write: if true`, а Firebase API keys оставались в истории Git. Rules уже исправлены и добавлены в `firestore.rules`; история очищена. Осталось ротировать/отозвать сами ключи в Google Cloud. | Исторически `git show 79f1f05:...` содержал `AIza...`; теперь `git grep` по всем refs возвращает 0. | `contract_tests.py` — PASS для rules и Git history. | Задеплоить `firestore.rules`, ротировать/ограничить ключи в Google Cloud. |
 | AUD-14 | **P1** | `CryptoManager.kt:36-37,191-194`; `SecurityManager.swift:19,36,116`; `AndroidManifest.xml:23`; backup XML | SECURITY | Мастер-ключ AES хранится открытым Base64 в `SharedPreferences`/`UserDefaults`, Android backup включён и не исключает sharedpref. Комментарий «EncryptedSharedPreferences in production» не соответствует коду. | Прямое чтение `airpaste_crypto.xml`/`defaults` даёт ключ; backup может вынести его с устройства. | Contract checks для EncryptedSharedPreferences/Keychain/backup — FAIL. | Android Keystore + EncryptedSharedPreferences; Keychain `kSecClassGenericPassword`; `allowBackup=false` или явное исключение ключей. |
 | AUD-15 | **P2** | `PersistentLanSession.kt:62-65`; `PersistentLanSessionTest.kt:29-32` | REGRESSION | Новый сброс breaker при любом отличии host/port срабатывает на первом же вызове (`activeHost == null`) и нейтрализует `tripCircuitBreakerForTesting`/реальный breaker. | `./gradlew :app:testDebugUnitTest --tests ...PersistentLanSessionTest` — 1 тест FAIL. | Существующий тест проекта, строка 32. | Сбрасывать breaker только при подтверждённом новом mDNS endpoint, а не на любом новом host/port; проверять изменения под `writeMutex`; обновить тест без ослабления семантики. |
 | AUD-16 | **P3** | `SentinelService.kt:199,798-801`; `MainActivity.kt:228-251` | REGRESSION / DEAD | `LogcatWatcher` считается удалённым в TASK-046, но запускается; приложение требует `READ_LOGS`, который на обычных устройствах не выдаётся. | Код содержит `setupLogcatWatcher()` и `LogcatWatcher(this)`. | Contract check «Logcat clipboard fallback is not active» — FAIL. | Удалить watcher и шаг READ_LOGS из UI либо вернуть документированный контракт и обосновать. |
@@ -124,7 +124,7 @@ NSD target ownership, single target wait, ACK-reader reconnect, FILE_EOF/SHA-256
 
 | Блок | Результат |
 |---|---|
-| Static contract/security | **20 passed, 0 failed** (Firebase history — WARN, требует destructive rotation/filter-repo) |
+| Static contract/security | **21 passed, 0 failed** |
 | Swift transport harness | **30 passed, 0 failed** |
 | Swift protocol detector | **7 passed, 0 failed** |
 | Swift legacy/WebRTC receiver safety | **5 passed, 0 failed** |
@@ -133,9 +133,8 @@ NSD target ownership, single target wait, ACK-reader reconnect, FILE_EOF/SHA-256
 | Android `audit.*` (5 классов) | **28 passed, 0 failed**, `BUILD SUCCESSFUL` |
 | Go relay tests | **25 passed, 0 failed** |
 
-Итого: **131 passed, 0 failed, 2 NOT TESTED**. Firebase keys в истории остаются
-известным риском; их ротация и очистка истории требуют отдельного destructive
-подтверждения пользователя.
+Итого: **132 passed, 0 failed, 2 NOT TESTED**. Firebase keys удалены из всей
+Git-истории; остаётся только ротация/отзыв самих ключей в Google Cloud.
 
 Android audit: `AuditProtocolTest` — 5, `PersistentLanSessionIdleReadTimeoutTest` — 3,
 `Task053AckFinalTerminalTest` — 6, `Task055SenderMetaEofTest` — 8,
